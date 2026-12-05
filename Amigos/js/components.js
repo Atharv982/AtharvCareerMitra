@@ -192,6 +192,18 @@ const UI = {
               </div>
             </div>
 
+            <div class="nav-dropdown">
+              <a href="#/reviews" class="nav-link ${currentRoute === '#/reviews' ? 'active' : ''}">
+                Reviews ${UI.icon("chevronDown", 12)}
+              </a>
+              <div class="nav-dropdown-menu">
+                <div class="nav-dropdown-heading">Real, non-anonymous feedback from students.</div>
+                ${UI.megaMenuItem("star", "All Reviews", "Read all student testimonials and outcomes.", "#/reviews")}
+                ${UI.megaMenuItem("message", "Write a Review", "Share your own experience — saved live.", "#/reviews", "setTimeout(() => document.getElementById('write-review-form')?.scrollIntoView({behavior:'smooth', block:'start'}), 80);")}
+                ${UI.megaMenuItem("filter", "Rating Breakdown", "See the 5-star to 1-star ratings chart.", "#/reviews", "setTimeout(() => document.getElementById('rating-chart')?.scrollIntoView({behavior:'smooth', block:'start'}), 80);")}
+              </div>
+            </div>
+
             <div class="nav-dropdown" id="help-nav-dropdown">
               <a href="#/help" class="nav-link ${['#/help', '#/customer-care', '#/customer-support'].includes(currentRoute) ? 'active' : ''}">
                 Help ${UI.icon("chevronDown", 12)}
@@ -279,6 +291,7 @@ const UI = {
           <a href="#/colleges" class="btn btn-sm ${currentRoute.startsWith('#/colleges') ? 'btn-primary' : 'btn-outline'}">Colleges</a>
           <a href="#/opportunities" class="btn btn-sm ${currentRoute.startsWith('#/opportunities') ? 'btn-primary' : 'btn-outline'}">Scholarships</a>
           <a href="#/roadmap" class="btn btn-sm ${currentRoute.startsWith('#/roadmap') ? 'btn-primary' : 'btn-outline'}">Roadmap</a>
+          <a href="#/reviews" class="btn btn-sm ${currentRoute.startsWith('#/reviews') ? 'btn-primary' : 'btn-outline'}">Reviews</a>
           <a href="${AppState.auth.isLoggedIn ? '#/dashboard' : '#/signin'}" class="btn btn-sm ${['#/dashboard', '#/signin', '#/register'].includes(currentRoute) ? 'btn-primary' : 'btn-outline'}">${AppState.auth.isLoggedIn ? 'Dashboard' : 'Sign In'}</a>
         </div>
       </header>
@@ -330,6 +343,7 @@ const UI = {
               <h4>Company & Support</h4>
               <ul>
                 <li><a href="#/about">About CareerMitra</a></li>
+                <li><a href="#/reviews">Student Testimonials</a></li>
                 <li><a href="#/help">Help Center & FAQ</a></li>
                 <li><a href="#/customer-care">Customer Care</a></li>
                 <li><a href="#/customer-support">Customer Support</a></li>

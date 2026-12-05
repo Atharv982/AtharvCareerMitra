@@ -470,7 +470,7 @@ html.dark .header-language-select {
 }
 .mobile-nav-bar::-webkit-scrollbar { display: none; }
 
-@media (max-width: 1100px) {
+@media (max-width: 1024px) {
   .nav-links { display: none; }
   .mobile-nav-bar { display: flex; }
 }
@@ -2353,42 +2353,45 @@ html.dark .auth-field-error {
    ========================================================================== */
 
 .header .container {
-  max-width: 1360px;
+  max-width: 1440px;
+  padding: 0 1rem;
 }
 
 .header-inner {
-  gap: 0.75rem;
+  gap: 0.65rem;
 }
 
 .brand {
   flex-shrink: 0;
   white-space: nowrap;
+  font-size: 1.15rem;
+  gap: 0.55rem;
 }
 
 .nav-links {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   justify-content: center;
-  gap: 0.15rem;
-  min-width: 0;
+  gap: 0.14rem;
+  min-width: max-content;
 }
 
 .nav-link {
-  padding: 0.42rem 0.58rem;
-  font-size: 0.85rem;
-  gap: 0.3rem;
+  padding: 0.4rem 0.52rem;
+  font-size: 0.84rem;
+  gap: 0.26rem;
   white-space: nowrap;
 }
 
 .nav-actions {
   flex-shrink: 0;
-  gap: 0.45rem;
+  gap: 0.42rem;
   min-width: 0;
 }
 
 .account-pill-trigger {
   min-height: 38px;
-  max-width: 225px;
-  padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+  max-width: 210px;
+  padding: 0.25rem 0.65rem 0.25rem 0.3rem;
   overflow: hidden;
 }
 
@@ -2408,8 +2411,54 @@ html.dark .auth-field-error {
   flex-shrink: 0;
 }
 
-/* Collapse 7-item center menu before it can touch right-side actions (e.g. 1280px laptops) */
-@media (max-width: 1320px) {
+/* Keep all 7 links (including Reviews) comfortably visible on 1025px-1359px laptops without touching actions */
+@media (max-width: 1359px) and (min-width: 1025px) {
+  .header-inner {
+    gap: 0.45rem;
+  }
+
+  .brand {
+    font-size: 1.05rem;
+    gap: 0.45rem;
+  }
+
+  .brand-icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .nav-links {
+    display: flex;
+    gap: 0.08rem;
+  }
+
+  .nav-link {
+    padding: 0.36rem 0.46rem;
+    font-size: 0.81rem;
+    gap: 0.2rem;
+  }
+
+  .nav-link > svg:not(:last-child) {
+    display: none;
+  }
+
+  .header-language-select {
+    padding: 0 0.35rem 0 0.45rem;
+    gap: 0.25rem;
+  }
+
+  .account-pill-trigger {
+    max-width: 175px;
+    padding: 0.22rem 0.5rem 0.22rem 0.25rem;
+  }
+
+  .account-pill-role {
+    display: none;
+  }
+}
+
+/* Collapse into mobile pill strip on tablets and narrow viewports */
+@media (max-width: 1024px) {
   .nav-links {
     display: none;
   }

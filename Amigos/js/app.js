@@ -397,8 +397,7 @@ const App = {
     } else if (hash === "#/about") {
       this.renderAbout(appEl);
     } else if (hash === "#/reviews") {
-      window.location.hash = "#/";
-      return;
+      this.renderReviews(appEl);
     } else if (hash === "#/help") {
       this.renderHelp(appEl);
     } else if (hash === "#/customer-care") {
