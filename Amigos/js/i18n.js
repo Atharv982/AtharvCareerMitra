@@ -517,6 +517,7 @@ function translatePhrase(text, language) {
 function translateAttributes(root, language) {
   const attrs = ["placeholder", "title", "aria-label"];
   root.querySelectorAll("*").forEach((el) => {
+    if (el.closest("[translate='no'], [data-no-i18n]")) return;
     attrs.forEach((attr) => {
       const value = el.getAttribute(attr);
       if (!value) return;
@@ -532,6 +533,9 @@ function translateTextNodes(root, language) {
       const parent = node.parentElement;
       if (!parent) return NodeFilter.FILTER_REJECT;
       if (["SCRIPT", "STYLE", "NOSCRIPT", "CODE", "IFRAME"].includes(parent.tagName)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (parent.closest("[translate='no'], [data-no-i18n]")) {
         return NodeFilter.FILTER_REJECT;
       }
       if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;

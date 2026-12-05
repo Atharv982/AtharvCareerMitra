@@ -23,14 +23,10 @@
 -- data — deliberately kept as static site data to keep this schema
 -- manageable).
 --
--- A note on accounts: this app has no real user authentication, only a
--- demo/local sign-in — so there's no secure way for the database to know
--- "which row belongs to the person asking." student_profiles is therefore
--- write-only from the site (insert + update, keyed by email) with no public
--- read access, so it works as a private backup/analytics record you can
--- browse in the Supabase dashboard, but the site itself keeps reading the
--- student's own profile back out of the browser's local storage, not the
--- database. See the comment above that table for the full explanation.
+-- Accounts & Security: this schema uses Supabase Auth (auth.users).
+-- student_profiles and bookings link each record to auth.users(id) via user_id
+-- and enforce Row Level Security scoped to auth.uid(), so authenticated users
+-- can only view and update their own private profile and booking records.
 -- ============================================================================
 
 
@@ -115,9 +111,10 @@ create table if not exists public.support_tickets (
   created_at timestamptz not null default now()
 );
 
--- 5. A live copy of every mentor session booked, mirrored from the booking modal
+-- 5. A live copy of every mentor session booked, linked to the authenticated user
 create table if not exists public.bookings (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users(id) on delete cascade,
   mentor_id text not null,
   mentor_name text not null,
   slot text,
@@ -129,36 +126,20 @@ create table if not exists public.bookings (
 
 
 -- ============================================================================
--- PROFILE TABLE
+-- PROFILE TABLE (Authenticated User Profiles, keyed by auth.users.id UID)
 -- ============================================================================
 
--- 6. A backup copy of each logged-in student's onboarding profile — their
--- academic details, interests, skill self-ratings, budget, shortlisted
--- colleges, and roadmap progress. One row per student, matched by email.
---
--- IMPORTANT — read before relying on this for anything sensitive:
--- Because this app has no real login system (see the top of this file),
--- there's no secure way to prove "this request is really from the student
--- who owns this email." So this table is INSERT + UPDATE only for the
--- public anon key, with NO public read access — nobody browsing the site
--- can query it back out, including the student it belongs to. In practice
--- that means:
---   - The site can save a copy of a student's profile here every time they
---     complete or edit the onboarding wizard, as a durable backup.
---   - You (the site owner) can browse it in the Supabase Table Editor —
---     useful for seeing how many students finished onboarding, what
---     streams/clusters are most common, etc.
---   - The site itself does NOT read this table back into the browser —
---     it keeps using the student's own local storage for that, exactly
---     like it does today. So nothing about the on-site experience changes;
---     this table is purely an additional, private backup channel.
--- If you later add real user accounts (Supabase Auth), swap the RLS
--- policies below for ones scoped to auth.uid() and this table can safely
--- become readable by its owner too.
+-- 6. User profile & onboarding data, linked to Supabase Auth user_id (UID).
+-- Each authenticated student or mentor owns exactly one row (user_id unique),
+-- protected by Row Level Security policies scoped to auth.uid().
 create table if not exists public.student_profiles (
   id uuid primary key default gen_random_uuid(),
+  user_id uuid unique references auth.users(id) on delete cascade,
   email text not null unique,
   name text,
+  role text not null default 'Student' check (role in ('Student', 'Mentor')),
+  avatar_url text,
+  login_method text,
   qualification text,
   stream text,
   percentage numeric(5,2),
@@ -181,19 +162,17 @@ create table if not exists public.student_profiles (
   updated_at timestamptz not null default now()
 );
 
+-- Safe migration statements for existing databases
+alter table public.bookings add column if not exists user_id uuid references auth.users(id) on delete cascade;
+alter table public.student_profiles add column if not exists user_id uuid references auth.users(id) on delete cascade;
+alter table public.student_profiles add column if not exists role text not null default 'Student';
+alter table public.student_profiles add column if not exists avatar_url text;
+alter table public.student_profiles add column if not exists login_method text;
+create unique index if not exists idx_student_profiles_user_id on public.student_profiles(user_id);
+
 
 -- ============================================================================
 -- Row Level Security
--- The site uses the public "anon" key, so RLS policies must explicitly allow
--- the actions the frontend performs.
---   - mentors / opportunities: public SELECT only (you manage rows yourself
---     from the Supabase dashboard, which uses your own login, not the anon
---     key, so it bypasses these policies automatically).
---   - reviews: public SELECT + INSERT (visitors write and read reviews).
---   - support_tickets / bookings: public INSERT only (visitors can submit,
---     nobody can read someone else's ticket or booking back out).
---   - student_profiles: public INSERT + UPDATE only, no SELECT at all (see
---     the big comment above the table for why).
 -- ============================================================================
 
 alter table public.mentors enable row level security;
@@ -203,29 +182,48 @@ alter table public.support_tickets enable row level security;
 alter table public.bookings enable row level security;
 alter table public.student_profiles enable row level security;
 
+drop policy if exists "Anyone can read mentors" on public.mentors;
 create policy "Anyone can read mentors" on public.mentors
   for select using (true);
 
+drop policy if exists "Anyone can read opportunities" on public.opportunities;
 create policy "Anyone can read opportunities" on public.opportunities
   for select using (true);
 
+drop policy if exists "Anyone can read reviews" on public.reviews;
 create policy "Anyone can read reviews" on public.reviews
   for select using (true);
 
+drop policy if exists "Anyone can submit a review" on public.reviews;
 create policy "Anyone can submit a review" on public.reviews
   for insert with check (true);
 
+drop policy if exists "Anyone can submit a support ticket" on public.support_tickets;
 create policy "Anyone can submit a support ticket" on public.support_tickets
   for insert with check (true);
 
-create policy "Anyone can submit a booking" on public.bookings
-  for insert with check (true);
+drop policy if exists "Anyone can submit a booking" on public.bookings;
+drop policy if exists "Authenticated users can read own bookings" on public.bookings;
+drop policy if exists "Authenticated users can insert own bookings" on public.bookings;
+create policy "Authenticated users can read own bookings" on public.bookings
+  for select using (auth.uid() = user_id);
+create policy "Authenticated users can insert own bookings" on public.bookings
+  for insert with check (auth.uid() = user_id or user_id is null);
 
-create policy "Anyone can create a student profile" on public.student_profiles
-  for insert with check (true);
+drop policy if exists "Anyone can create a student profile" on public.student_profiles;
+drop policy if exists "Anyone can update a student profile" on public.student_profiles;
+drop policy if exists "Users can view their own profile" on public.student_profiles;
+drop policy if exists "Users can insert their own profile" on public.student_profiles;
+drop policy if exists "Users can update their own profile" on public.student_profiles;
 
-create policy "Anyone can update a student profile" on public.student_profiles
-  for update using (true) with check (true);
+create policy "Users can view their own profile" on public.student_profiles
+  for select using (auth.uid() = user_id);
+
+create policy "Users can insert their own profile" on public.student_profiles
+  for insert with check (auth.uid() = user_id);
+
+create policy "Users can update their own profile" on public.student_profiles
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 
 -- ============================================================================

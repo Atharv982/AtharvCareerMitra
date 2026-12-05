@@ -2,6 +2,8 @@
  * CareerMitra - Main Application & Controller
  */
 
+const PROTECTED_ROUTES = new Set(["#/dashboard", "#/career-profile", "#/my-profile", "#/onboarding"]);
+
 const App = {
   activeCollegeTab: "map",
   activeLivingExpense: 8500,
@@ -10,13 +12,20 @@ const App = {
   collegePathwayFilter: "All Pathways",
   collegeBudgetFilter: 600000,
   collegeSortBy: "placement",
+  loginRole: "student",
+  authStep: "login",
+  authNotice: null,
+  authBusy: false,
+  postLoginHash: null,
+  mfaEnrollData: null,
+  isPasswordRecoveryMode: false,
 
   init() {
     // Initial listeners
     window.addEventListener("hashchange", () => this.handleRoute());
     AppState.subscribe((type, data) => this.handleStateChange(type, data));
 
-    // Global Click Handler for theme toggle & user actions
+    // Global Click Handler for theme toggle & dropdown dismissal
     document.addEventListener("click", (e) => {
       if (e.target.closest("#theme-toggle-btn")) {
         AppState.toggleTheme();
@@ -29,12 +38,229 @@ const App = {
       });
     });
 
-    // Render initial route immediately with built-in data so the page
-    // never looks empty while we wait on the network.
+    // Render initial shell immediately (auth starts in "loading" state — never a hardcoded default user)
     this.handleRoute();
 
-    // Then quietly hydrate mentors/opportunities from Supabase, if connected.
+    // Wire up Supabase Auth session listener & resolve initial session
+    this.initAuth();
+
+    // Quietly hydrate mentors/opportunities from Supabase, if connected.
     this.hydrateFromBackend();
+  },
+
+  async initAuth() {
+    if (!Auth.isAvailable()) {
+      AppState.clearSession();
+      this.handleRoute();
+      return;
+    }
+
+    Auth.onAuthStateChange(async (event, session) => {
+      if (event === "PASSWORD_RECOVERY") {
+        this.isPasswordRecoveryMode = true;
+        this.authStep = "reset";
+        this.authNotice = { type: "info", message: "Enter your new password below to complete your reset." };
+        if (session) {
+          await this.hydrateAuthSession(session, event);
+        }
+        window.location.hash = "#/reset-password";
+        this.handleRoute();
+        return;
+      }
+
+      if (event === "SIGNED_OUT") {
+        this.isPasswordRecoveryMode = false;
+        this.mfaEnrollData = null;
+        AppState.clearSession();
+        this.handleRoute();
+        return;
+      }
+
+      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") {
+        await this.hydrateAuthSession(session, event);
+        this.handleRoute();
+      }
+    });
+
+    await this.resolveInitialSession();
+  },
+
+  parseOAuthCallbackParams() {
+    const searchParams = new URLSearchParams(window.location.search || "");
+    const rawHash = window.location.hash || "";
+    const hashQuery = rawHash.startsWith("#error=") || rawHash.startsWith("#access_token=")
+      ? rawHash.slice(1)
+      : "";
+    const hashParams = new URLSearchParams(hashQuery);
+
+    const error = searchParams.get("error") || hashParams.get("error");
+    const errorCode = searchParams.get("error_code") || hashParams.get("error_code");
+    const errorDescription = searchParams.get("error_description") || hashParams.get("error_description");
+    const hasCode = searchParams.has("code");
+    const hasAccessToken = hashParams.has("access_token");
+
+    return { error, errorCode, errorDescription, hasCode, hasAccessToken };
+  },
+
+  cleanOAuthUrlParams(targetHash = null) {
+    try {
+      const nextHash = targetHash || window.location.hash || "#/";
+      if (window.location.search || nextHash !== window.location.hash) {
+        window.history.replaceState(null, "", `${window.location.pathname}${nextHash}`);
+      }
+    } catch {
+      if (targetHash) window.location.hash = targetHash;
+    }
+  },
+
+  async resolveInitialSession() {
+    try {
+      const cb = this.parseOAuthCallbackParams();
+      if (cb.error) {
+        Auth.consumeIntendedRole();
+        Auth.consumeOAuthPending();
+        const isCancelled = cb.error === "access_denied" || /cancel|denied/i.test(cb.errorDescription || "");
+        this.authNotice = {
+          type: "error",
+          message: isCancelled
+            ? "Google sign-in was cancelled. Please try again or sign in with Email & Password."
+            : (cb.errorDescription || "Google authentication failed. Please try again.")
+        };
+        AppState.clearSession();
+        this.authStep = "login";
+        this.cleanOAuthUrlParams("#/signin");
+        this.handleRoute();
+        return;
+      }
+
+      const { session, error } = await Auth.getSession();
+      if (error || !session) {
+        if (error) await Auth.signOut();
+        const wasOAuthPending = Auth.consumeOAuthPending();
+        if (wasOAuthPending && !this.authNotice) {
+          this.authNotice = {
+            type: "error",
+            message: "Google sign-in did not complete. Please try again."
+          };
+        }
+        AppState.clearSession();
+        if (cb.hasCode || cb.hasAccessToken) {
+          this.cleanOAuthUrlParams("#/signin");
+        }
+        this.handleRoute();
+        return;
+      }
+
+      // Verify user token is still valid server-side (handles revoked/expired sessions gracefully)
+      const { user, error: userErr } = await Auth.getUser();
+      if (userErr || !user) {
+        await Auth.signOut();
+        AppState.clearSession();
+        this.authNotice = { type: "info", message: "Your previous session expired. Please sign in again." };
+        this.handleRoute();
+        return;
+      }
+
+      await this.hydrateAuthSession(session, cb.hasCode || cb.hasAccessToken ? "SIGNED_IN" : "INITIAL_SESSION");
+      if (cb.hasCode || cb.hasAccessToken) {
+        this.cleanOAuthUrlParams(window.location.hash || "#/dashboard");
+      }
+      this.handleRoute();
+    } catch {
+      AppState.clearSession();
+      this.handleRoute();
+    }
+  },
+
+  async hydrateAuthSession(session, event = "INITIAL_SESSION") {
+    if (!session?.user) {
+      AppState.clearSession();
+      return;
+    }
+
+    const u = session.user;
+    const meta = u.user_metadata || {};
+    const provider = u.app_metadata?.provider || "email";
+    const loginMethod = provider === "google" ? "Google" : "Email & Password";
+    const rawName = meta.full_name || meta.name || [meta.given_name, meta.family_name].filter(Boolean).join(" ") || "";
+    const email = u.email || "";
+    const displayName = rawName.trim() || (email ? email.split("@")[0] : "User");
+    const avatarUrl = meta.avatar_url || meta.picture || "";
+    const intendedRole = Auth.consumeIntendedRole();
+    const role = (meta.role || intendedRole || "Student") === "Mentor" ? "Mentor" : "Student";
+    const wasOAuthPending = Auth.consumeOAuthPending();
+
+    // Persist selected Student/Mentor role onto a brand-new OAuth user's metadata if not yet stored
+    if (provider === "google" && !meta.role && intendedRole) {
+      Auth.updateUser({ data: { role } }).catch(() => {});
+    }
+
+    // Check TOTP 2FA factors & assurance level
+    let mfaInfo = { enabled: false, factorId: null, requiresChallenge: false };
+    try {
+      const [{ data: factorData }, { data: aalData }] = await Promise.all([
+        Auth.mfa.listFactors(),
+        Auth.mfa.getAssuranceLevel()
+      ]);
+      const verifiedTotp = (factorData?.totp || []).filter((f) => f.status === "verified");
+      const requiresChallenge = Boolean(
+        verifiedTotp.length > 0 &&
+        aalData?.nextLevel === "aal2" &&
+        aalData?.currentLevel !== "aal2"
+      );
+      mfaInfo = {
+        enabled: verifiedTotp.length > 0,
+        factorId: verifiedTotp[0]?.id || null,
+        requiresChallenge
+      };
+    } catch {
+      // MFA check unavailable — continue without blocking login
+    }
+
+    // Fetch or create user profile in database keyed by UID (never duplicating)
+    let dbProfile = null;
+    let dbBookings = [];
+    try {
+      [dbProfile, dbBookings] = await Promise.all([
+        Backend.studentProfile.ensureForAuthUser({
+          userId: u.id,
+          email,
+          name: displayName,
+          role,
+          avatarUrl,
+          loginMethod,
+          profile: AppState.profile
+        }),
+        Backend.bookings.listMine(u.id)
+      ]);
+    } catch {
+      // Continue with auth session metadata + UID-scoped local cache
+    }
+
+    AppState.syncFromSupabaseSession(session, dbProfile, mfaInfo, dbBookings, role);
+
+    if (mfaInfo.requiresChallenge) {
+      this.authStep = "mfa";
+      if ((window.location.hash || "#/") !== "#/signin") {
+        window.location.hash = "#/signin";
+      }
+      return;
+    }
+
+    const currentHash = (window.location.hash || "#/").split("?")[0];
+    const isAuthRoute = ["#/signin", "#/register", "#/signup", "#/auth-callback"].includes(currentHash) || currentHash.startsWith("#access_token=");
+
+    if ((event === "SIGNED_IN" || wasOAuthPending) && !this.isPasswordRecoveryMode && (isAuthRoute || wasOAuthPending)) {
+      const target = this.postLoginHash || (this.redirectToMfaSetup ? "#/my-profile" : "#/dashboard");
+      this.postLoginHash = null;
+      this.redirectToMfaSetup = false;
+      this.authStep = "login";
+      this.authNotice = null;
+      window.location.hash = target;
+    } else if (currentHash === "#/auth-callback" || currentHash.startsWith("#access_token=")) {
+      window.location.hash = this.postLoginHash || "#/dashboard";
+      this.postLoginHash = null;
+    }
   },
 
   // Replaces the contents of MENTORS_DATA / OPPORTUNITIES_DATA in place
@@ -81,7 +307,8 @@ const App = {
   },
 
   handleRoute() {
-    const hash = window.location.hash || "#/";
+    const rawHash = window.location.hash || "#/";
+    const hash = rawHash.split("?")[0] || "#/";
     const appEl = document.getElementById("app");
     const headerContainer = document.getElementById("header-container");
     const footerContainer = document.getElementById("footer-container");
@@ -91,9 +318,54 @@ const App = {
 
     window.scrollTo({ top: 0, behavior: "smooth" });
 
+    // Handle Supabase OAuth/recovery hash redirects gracefully
+    if (hash.startsWith("#access_token=") || hash.startsWith("#error=") || hash === "#/auth-callback") {
+      if (AppState.auth.status === "loading") {
+        this.renderAuthLoadingState(appEl, "Completing sign-in...");
+        this.applyPageLanguage();
+        return;
+      }
+      if (AppState.auth.isLoggedIn) {
+        window.location.hash = this.postLoginHash || "#/dashboard";
+        return;
+      }
+      window.location.hash = "#/signin";
+      return;
+    }
+
+    // Protected route guard: never render user dashboards with loading/unauthenticated/default data
+    if (PROTECTED_ROUTES.has(hash)) {
+      if (AppState.auth.status === "loading") {
+        this.renderAuthLoadingState(appEl, "Verifying your session...");
+        this.applyPageLanguage();
+        return;
+      }
+      if (AppState.auth.mfaRequired) {
+        this.authStep = "mfa";
+        window.location.hash = "#/signin";
+        this.renderSignIn(appEl);
+        this.applyPageLanguage();
+        return;
+      }
+      if (!AppState.auth.isLoggedIn || !AppState.auth.user) {
+        this.postLoginHash = hash;
+        this.authStep = "login";
+        this.authNotice = {
+          type: "info",
+          message: "Please sign in to access your private dashboard and profile."
+        };
+        window.location.hash = "#/signin";
+        this.renderSignIn(appEl);
+        this.applyPageLanguage();
+        return;
+      }
+    }
+
     // Route dispatching
     if (hash === "#/" || hash === "") {
       this.renderHome(appEl);
+    } else if (hash === "#/dashboard") {
+      this.renderDashboard(appEl);
     } else if (hash === "#/onboarding") {
       this.renderOnboarding(appEl);
     } else if (hash === "#/career-profile") {
@@ -113,10 +385,20 @@ const App = {
       this.renderRoadmap(appEl);
     } else if (hash === "#/signin") {
       this.renderSignIn(appEl);
+    } else if (hash === "#/register" || hash === "#/signup") {
+      this.authStep = "register";
+      this.renderSignIn(appEl);
+    } else if (hash === "#/forgot-password") {
+      this.authStep = "forgot";
+      this.renderSignIn(appEl);
+    } else if (hash === "#/reset-password") {
+      this.authStep = "reset";
+      this.renderSignIn(appEl);
     } else if (hash === "#/about") {
       this.renderAbout(appEl);
     } else if (hash === "#/reviews") {
-      this.renderReviews(appEl);
+      window.location.hash = "#/";
+      return;
     } else if (hash === "#/help") {
       this.renderHelp(appEl);
     } else if (hash === "#/customer-care") {
@@ -124,7 +406,8 @@ const App = {
     } else if (hash === "#/customer-support") {
       this.renderCustomerSupport(appEl);
     } else if (hash === "#/team") {
-      this.renderTeam(appEl);
+      window.location.hash = "#/about";
+      return;
     } else {
       appEl.innerHTML = `
         <div class="container" style="padding: 5rem 0; text-align: center;">
@@ -136,6 +419,113 @@ const App = {
     }
 
     this.applyPageLanguage();
+  },
+
+  renderAuthLoadingState(container, label = "Loading your account...") {
+    container.innerHTML = `
+      <div class="container" style="padding: 3rem 1.25rem;">
+        <div class="card auth-loading-card" role="status" aria-live="polite">
+          <div class="auth-spinner-lg" aria-hidden="true"></div>
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.4rem;">${UI.escapeHtml(label)}</h2>
+          <p style="color: var(--muted-text); font-size: 0.9rem;">
+            Retrieving your authenticated profile and preferences securely.
+          </p>
+        </div>
+      </div>
+    `;
+  },
+
+  renderDashboard(container) {
+    const user = AppState.auth.user;
+    if (!user) return;
+    const p = AppState.profile;
+    const stepsCompleted = Math.min(AppState.onboardingStep + 1, 7);
+    const roadmapPct = Math.round(((AppState.roadmapProgress || []).length / ROADMAP_STEPS.length) * 100);
+    const shortlisted = COLLEGES_DATA.filter((c) => AppState.bookmarks.includes(c.id));
+
+    container.innerHTML = `
+      <div class="container" style="padding: 2.5rem 0;">
+        <div class="card dashboard-hero-card">
+          <div style="display: flex; align-items: center; gap: 1rem; min-width: 0;">
+            ${UI.renderUserAvatar(user, 64)}
+            <div style="min-width: 0;" translate="no">
+              <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.25rem;">
+                <span class="badge badge-emerald">${UI.escapeHtml(user.role)}</span>
+                <span class="badge badge-outline">${UI.escapeHtml(user.loginMethod)}</span>
+                ${user.mfaEnabled ? `<span class="badge badge-sky">${UI.icon("shield", 11)} 2FA Active</span>` : ""}
+              </div>
+              <h1 style="font-size: 1.75rem; margin: 0;">Welcome, ${UI.escapeHtml(user.name)}</h1>
+              <p style="color: var(--muted-text); font-size: 0.88rem; margin-top: 0.15rem; overflow: hidden; text-overflow: ellipsis;">
+                ${UI.escapeHtml(user.email)}
+              </p>
+            </div>
+          </div>
+          <div style="display: flex; gap: 0.65rem; flex-wrap: wrap;">
+            <a href="#/career-profile" class="btn btn-outline btn-sm">${UI.icon("target", 15)} Career Profile</a>
+            <a href="#/my-profile" class="btn btn-primary btn-sm">${UI.icon("user", 15)} Account &amp; Security</a>
+          </div>
+        </div>
+
+        <div class="dashboard-kpi-grid">
+          <div class="card">
+            <span style="font-size: 0.75rem; font-weight: 700; color: var(--muted-text); text-transform: uppercase;">Profile Wizard</span>
+            <div style="font-size: 1.75rem; font-weight: 800; color: var(--primary); font-family: var(--font-display); margin-top: 0.25rem;">${stepsCompleted}/7</div>
+            <p style="font-size: 0.8rem; color: var(--muted-text); margin-top: 0.2rem;">Steps completed</p>
+          </div>
+          <div class="card">
+            <span style="font-size: 0.75rem; font-weight: 700; color: var(--muted-text); text-transform: uppercase;">Shortlisted Colleges</span>
+            <div style="font-size: 1.75rem; font-weight: 800; color: var(--primary); font-family: var(--font-display); margin-top: 0.25rem;">${shortlisted.length}</div>
+            <p style="font-size: 0.8rem; color: var(--muted-text); margin-top: 0.2rem;">Saved to your account</p>
+          </div>
+          <div class="card">
+            <span style="font-size: 0.75rem; font-weight: 700; color: var(--muted-text); text-transform: uppercase;">Scheduled Calls</span>
+            <div style="font-size: 1.75rem; font-weight: 800; color: var(--primary); font-family: var(--font-display); margin-top: 0.25rem;">${AppState.bookings.length}</div>
+            <p style="font-size: 0.8rem; color: var(--muted-text); margin-top: 0.2rem;">Mentor consultations</p>
+          </div>
+          <div class="card">
+            <span style="font-size: 0.75rem; font-weight: 700; color: var(--muted-text); text-transform: uppercase;">Roadmap Progress</span>
+            <div style="font-size: 1.75rem; font-weight: 800; color: var(--primary); font-family: var(--font-display); margin-top: 0.25rem;">${roadmapPct}%</div>
+            <p style="font-size: 0.8rem; color: var(--muted-text); margin-top: 0.2rem;">Milestones checked</p>
+          </div>
+        </div>
+
+        <div class="dashboard-main-grid">
+          <div class="card">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+              <h2 style="font-size: 1.2rem;">${user.role === "Mentor" ? "Mentor Workspace" : "Your Academic Snapshot"}</h2>
+              <a href="#/onboarding" class="btn btn-outline btn-sm">Edit Wizard</a>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 0.65rem; font-size: 0.9rem;">
+              <div style="display: flex; justify-content: space-between;"><span style="color: var(--muted-text);">Stream / Focus</span><strong>${UI.escapeHtml(p.stream)}</strong></div>
+              <div style="display: flex; justify-content: space-between;"><span style="color: var(--muted-text);">Target Cluster</span><strong>${UI.escapeHtml(p.area)}</strong></div>
+              <div style="display: flex; justify-content: space-between;"><span style="color: var(--muted-text);">Primary Language</span><strong>${UI.escapeHtml(p.language)}</strong></div>
+              <div style="display: flex; justify-content: space-between;"><span style="color: var(--muted-text);">Annual Budget</span><strong style="color: var(--primary);">₹${(p.budget || 0).toLocaleString("en-IN")}</strong></div>
+            </div>
+            <div style="margin-top: 1.25rem; display: flex; gap: 0.65rem; flex-wrap: wrap;">
+              <a href="#/mentors" class="btn btn-primary btn-sm">${UI.icon("users", 15)} Browse Mentors</a>
+              <a href="#/colleges" class="btn btn-outline btn-sm">${UI.icon("building", 15)} Explore Colleges</a>
+              <a href="#/opportunities" class="btn btn-outline btn-sm">${UI.icon("award", 15)} Scholarships</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 style="font-size: 1.2rem; margin-bottom: 1rem;">Scheduled Mentor Calls</h2>
+            ${AppState.bookings.length === 0 ? `
+              <p style="color: var(--muted-text); font-size: 0.88rem; margin-bottom: 1rem;">No sessions booked for your account yet.</p>
+              <a href="#/mentors" class="btn btn-outline btn-sm">Find a Mentor</a>
+            ` : AppState.bookings.slice(0, 4).map((b) => `
+              <div style="padding: 0.75rem; background: var(--soft); border-radius: var(--radius-sm); margin-bottom: 0.65rem;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <strong style="font-size: 0.9rem;">${UI.escapeHtml(b.mentorName)}</strong>
+                  <span class="badge badge-emerald" style="font-size: 0.65rem;">${UI.escapeHtml(b.status)}</span>
+                </div>
+                <p style="font-size: 0.78rem; color: var(--muted-text); margin-top: 0.2rem;">${UI.escapeHtml(b.slot || "Scheduled")}</p>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      </div>
+    `;
   },
 
   applyPageLanguage() {
@@ -369,6 +759,8 @@ const App = {
      2A. CAREER PROFILE (advanced read-only view of the onboarding data)
      ======================================================================== */
   renderCareerProfile(container) {
+    const user = AppState.auth.user;
+    if (!user) return;
     const p = AppState.profile;
     const skillEntries = Object.entries(p.skills || {});
     const stepsCompleted = Math.min(AppState.onboardingStep + 1, 7);
@@ -377,6 +769,13 @@ const App = {
       <div class="container" style="padding: 2.5rem 0; max-width: 920px;">
         <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 2rem;">
           <div>
+            <div style="display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.65rem;" translate="no">
+              ${UI.renderUserAvatar(user, 32)}
+              <div>
+                <strong style="font-size: 0.9rem; display: block; line-height: 1.2;">${UI.escapeHtml(user.name)}</strong>
+                <span style="font-size: 0.76rem; color: var(--muted-text);">${UI.escapeHtml(user.email)} &bull; ${UI.escapeHtml(user.role)}</span>
+              </div>
+            </div>
             <span class="badge badge-emerald" style="margin-bottom: 0.5rem;">${UI.icon("target", 14)} Career Profile</span>
             <h1 style="font-size: 2.1rem;">Your Academic &amp; Career Snapshot</h1>
             <p style="color: var(--muted-text); margin-top: 0.25rem;">Everything mentors and the matching engine use to rank colleges, mentors, and scholarships for you.</p>
@@ -467,52 +866,75 @@ const App = {
      2B. MY PROFILE (account details for the logged-in user)
      ======================================================================== */
   renderMyProfile(container) {
-    if (!AppState.auth.isLoggedIn) {
-      window.location.hash = "#/signin";
-      this.renderSignIn(container);
-      return;
-    }
     const user = AppState.auth.user;
+    if (!AppState.auth.isLoggedIn || !user) return;
+
+    const enroll = this.mfaEnrollData;
 
     container.innerHTML = `
       <div class="container" style="padding: 3rem 0; display: flex; justify-content: center;">
-        <div class="my-profile-card">
-          <div class="my-profile-header">
-            <div class="avatar avatar-emerald my-profile-avatar">${user.avatar}</div>
-            <strong class="my-profile-name">${user.name}</strong>
-            <span class="my-profile-email">${user.email}</span>
-            <div style="margin-top: 0.6rem; display: flex; gap: 0.4rem; justify-content: center; flex-wrap: wrap;">
-              <span class="badge badge-emerald">${user.role}</span>
-              ${user.mfaEnabled ? `<span class="badge badge-sky">${UI.icon("shield", 11)} 2FA On</span>` : `<span class="badge badge-outline">2FA Off</span>`}
+        <div class="my-profile-card" style="max-width: 500px;">
+          <div class="my-profile-header" translate="no">
+            <div style="margin-bottom: 0.9rem;">
+              ${UI.renderUserAvatar(user, 76, "my-profile-avatar")}
             </div>
+            <strong class="my-profile-name">${UI.escapeHtml(user.name)}</strong>
+            <span class="my-profile-email">${UI.escapeHtml(user.email)}</span>
+            <div style="margin-top: 0.7rem; display: flex; gap: 0.4rem; justify-content: center; flex-wrap: wrap;">
+              <span class="badge" style="background: rgba(255,255,255,0.2); color: #ffffff; border: 1px solid rgba(255,255,255,0.35);">${UI.escapeHtml(user.role)}</span>
+              ${user.mfaEnabled
+                ? `<span class="badge" style="background: rgba(255,255,255,0.2); color: #ffffff; border: 1px solid rgba(255,255,255,0.35);">${UI.icon("shield", 11)} 2FA On</span>`
+                : `<span class="badge" style="background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.9); border: 1px solid rgba(255,255,255,0.25);">2FA Off</span>`}
+            </div>
+            <span style="margin-top: 0.55rem; font-size: 0.7rem; opacity: 0.8; font-family: monospace;">
+              UID: ${UI.escapeHtml(user.uid)}
+            </span>
           </div>
 
           <div class="my-profile-actions">
             <div class="my-profile-action-row" style="cursor: default;">
-              <span class="nav-dropdown-item-icon">${UI.icon("info", 17)}</span>
+              <span class="nav-dropdown-item-icon">${UI.icon("user", 17)}</span>
               <span style="flex: 1; min-width: 0;">
-                <strong style="display: block; font-size: 0.88rem; margin-bottom: 0.5rem;">Customize Profile</strong>
+                <label for="profile-name-input" style="display: block; font-size: 0.88rem; font-weight: 700; margin-bottom: 0.45rem;">Full Name</label>
                 <form onsubmit="event.preventDefault(); App.handleRenameProfile();" style="display: flex; gap: 0.5rem;">
-                  <input type="text" id="profile-name-input" class="text-input" value="${user.name}" style="font-size: 0.85rem; padding: 0.45rem 0.65rem;" required>
+                  <input type="text" id="profile-name-input" name="full_name" autocomplete="name" class="text-input" value="${UI.escapeHtml(user.name)}" style="font-size: 0.85rem; padding: 0.45rem 0.65rem;" required>
                   <button type="submit" class="btn btn-primary btn-sm" style="flex-shrink: 0;">Save</button>
                 </form>
               </span>
             </div>
 
-            <a href="#/my-profile" class="my-profile-action-row" onclick="App.toggleMfaFromProfile(); return false;">
-              <span class="nav-dropdown-item-icon">${UI.icon("shield", 17)}</span>
-              <span style="flex: 1; min-width: 0;">
-                <strong style="display: block; font-size: 0.88rem;">Two-Factor Authentication</strong>
-                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">${user.mfaEnabled ? "Enabled — tap to turn off" : "Disabled — tap to turn on"}</span>
-              </span>
-              <span class="badge ${user.mfaEnabled ? "badge-emerald" : "badge-outline"}" style="font-size: 0.68rem; flex-shrink: 0;">${user.mfaEnabled ? "ON" : "OFF"}</span>
-            </a>
+            <div class="my-profile-action-row" style="cursor: default; flex-direction: column; align-items: stretch;">
+              <div style="display: flex; align-items: center; gap: 0.75rem;">
+                <span class="nav-dropdown-item-icon">${UI.icon("shield", 17)}</span>
+                <span style="flex: 1; min-width: 0;">
+                  <strong style="display: block; font-size: 0.88rem;">Two-Factor Authentication (TOTP)</strong>
+                  <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">
+                    ${user.mfaEnabled ? "Authenticator app protection is active on this account." : "Protect password logins with an authenticator app (Google Authenticator / Authy)."}
+                  </span>
+                </span>
+                <button type="button" class="btn btn-sm ${user.mfaEnabled ? 'btn-outline' : 'btn-primary'}" onclick="App.toggleMfaFromProfile()">
+                  ${user.mfaEnabled ? "Disable" : "Set Up 2FA"}
+                </button>
+              </div>
+              ${enroll ? `
+                <div style="margin-top: 1rem; padding: 1rem; background: var(--soft); border-radius: var(--radius-md); text-align: center;">
+                  <p style="font-size: 0.82rem; font-weight: 600; margin-bottom: 0.35rem;">Scan this QR code in your authenticator app</p>
+                  ${enroll.qrCode ? `<div class="mfa-qr-box"><img src="${enroll.qrCode}" alt="2FA QR Code" width="160" height="160"></div>` : ""}
+                  <p style="font-size: 0.72rem; color: var(--muted-text); word-break: break-all; margin-bottom: 0.75rem;">Secret: <code>${UI.escapeHtml(enroll.secret)}</code></p>
+                  <form onsubmit="event.preventDefault(); App.confirmMfaEnrollment();" style="display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap;">
+                    <input type="text" id="mfa-enroll-code" name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" class="text-input" placeholder="6-digit code" style="max-width: 150px; text-align: center; font-weight: 700;" required>
+                    <button type="submit" class="btn btn-primary btn-sm">Verify &amp; Enable</button>
+                    <button type="button" class="btn btn-outline btn-sm" onclick="App.cancelMfaEnrollment()">Cancel</button>
+                  </form>
+                </div>
+              ` : ""}
+            </div>
 
-            <a href="#/signin" class="my-profile-action-row" onclick="App.authStep='forgot'; App.loginRole='${user.role === "Mentor" ? "mentor" : "student"}';">
+            <a href="#/forgot-password" class="my-profile-action-row" onclick="App.authStep='forgot'; App.loginRole='${user.role === "Mentor" ? "mentor" : "student"}';">
               <span class="nav-dropdown-item-icon">${UI.icon("lock", 17)}</span>
               <span style="flex: 1; min-width: 0;">
-                <strong style="display: block; font-size: 0.88rem;">Passwords &amp; Autofill</strong>
-                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Reset or change your password.</span>
+                <strong style="display: block; font-size: 0.88rem;">Password &amp; Recovery</strong>
+                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Send a password reset email to ${UI.escapeHtml(user.email)}.</span>
               </span>
               <span style="color: var(--muted-text); flex-shrink: 0;">${UI.icon("arrowRight", 14)}</span>
             </a>
@@ -521,9 +943,18 @@ const App = {
               <span class="nav-dropdown-item-icon">${UI.icon(user.loginMethod === "Google" ? "google" : "mail", 17)}</span>
               <span style="flex: 1; min-width: 0;">
                 <strong style="display: block; font-size: 0.88rem;">Login Method</strong>
-                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Signed in with ${user.loginMethod || "Email & Password"}.</span>
+                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Signed in with ${UI.escapeHtml(user.loginMethod || "Email & Password")}.</span>
               </span>
             </div>
+
+            <a href="#/dashboard" class="my-profile-action-row">
+              <span class="nav-dropdown-item-icon">${UI.icon("layoutDashboard", 17)}</span>
+              <span style="flex: 1; min-width: 0;">
+                <strong style="display: block; font-size: 0.88rem;">Dashboard</strong>
+                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">View shortlisted colleges and scheduled mentor calls.</span>
+              </span>
+              <span style="color: var(--muted-text); flex-shrink: 0;">${UI.icon("arrowRight", 14)}</span>
+            </a>
 
             <a href="#/career-profile" class="my-profile-action-row">
               <span class="nav-dropdown-item-icon">${UI.icon("target", 17)}</span>
@@ -534,17 +965,17 @@ const App = {
               <span style="color: var(--muted-text); flex-shrink: 0;">${UI.icon("arrowRight", 14)}</span>
             </a>
 
-            <a href="#/signin" class="my-profile-action-row" onclick="App.loginRole='${user.role === "Mentor" ? "student" : "mentor"}'; App.authStep='login';">
+            <a href="#/signin" class="my-profile-action-row" onclick="App.handleSwitchAccount(); return false;">
               <span class="nav-dropdown-item-icon">${UI.icon("users", 17)}</span>
               <span style="flex: 1; min-width: 0;">
                 <strong style="display: block; font-size: 0.88rem;">Switch Account</strong>
-                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Sign in as a different student or mentor.</span>
+                <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">Sign out and log in as a different student or mentor.</span>
               </span>
               <span style="color: var(--muted-text); flex-shrink: 0;">${UI.icon("arrowRight", 14)}</span>
             </a>
 
-            <a href="#/" class="my-profile-action-row" onclick="App.handleLogout(); return false;" style="color: var(--amber);">
-              <span class="nav-dropdown-item-icon" style="color: var(--amber);">${UI.icon("arrowRight", 17)}</span>
+            <a href="#/signin" class="my-profile-action-row" onclick="App.handleLogout(); return false;" style="color: var(--rose);">
+              <span class="nav-dropdown-item-icon" style="color: var(--rose);">${UI.icon("logOut", 17)}</span>
               <span style="flex: 1; min-width: 0;">
                 <strong style="display: block; font-size: 0.88rem;">Log Out</strong>
                 <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.1rem;">End your current session on this device.</span>
@@ -556,20 +987,78 @@ const App = {
     `;
   },
 
-  toggleMfaFromProfile() {
-    const enabled = AppState.toggleMfa();
-    UI.toast(`Two-factor authentication ${enabled ? "enabled" : "disabled"}.`, "success");
+  async toggleMfaFromProfile() {
+    const user = AppState.auth.user;
+    if (!user) return;
+
+    if (user.mfaEnabled && user.mfaFactorId) {
+      const { error } = await Auth.mfa.unenroll(user.mfaFactorId);
+      if (error) {
+        UI.toast(error.message || "Could not disable 2FA.", "error");
+        return;
+      }
+      this.mfaEnrollData = null;
+      AppState.setMfaState({ enabled: false, factorId: null, requiresChallenge: false });
+      UI.toast("Two-factor authentication disabled.", "success");
+      this.renderMyProfile(document.getElementById("app"));
+      return;
+    }
+
+    const { data, error } = await Auth.mfa.enrollTotp();
+    if (error || !data) {
+      UI.toast(error?.message || "Could not start 2FA setup. Check Supabase MFA settings.", "error");
+      return;
+    }
+    this.mfaEnrollData = {
+      factorId: data.id,
+      qrCode: data.totp?.qr_code || "",
+      secret: data.totp?.secret || ""
+    };
     this.renderMyProfile(document.getElementById("app"));
   },
 
-  handleRenameProfile() {
+  async confirmMfaEnrollment() {
+    if (!this.mfaEnrollData?.factorId) return;
+    const code = document.getElementById("mfa-enroll-code")?.value.trim();
+    if (!/^\d{6}$/.test(code || "")) {
+      UI.toast("Enter the 6-digit code from your authenticator app.", "error");
+      return;
+    }
+    const { error } = await Auth.mfa.challengeAndVerify(this.mfaEnrollData.factorId, code);
+    if (error) {
+      UI.toast(error.message || "Invalid verification code.", "error");
+      return;
+    }
+    const factorId = this.mfaEnrollData.factorId;
+    this.mfaEnrollData = null;
+    AppState.setMfaState({ enabled: true, factorId, requiresChallenge: false });
+    UI.toast("Two-factor authentication enabled!", "success");
+    this.renderMyProfile(document.getElementById("app"));
+  },
+
+  async cancelMfaEnrollment() {
+    if (this.mfaEnrollData?.factorId) {
+      await Auth.mfa.unenroll(this.mfaEnrollData.factorId).catch(() => {});
+    }
+    this.mfaEnrollData = null;
+    this.renderMyProfile(document.getElementById("app"));
+  },
+
+  async handleRenameProfile() {
     const input = document.getElementById("profile-name-input");
     const newName = input?.value.trim();
     if (!newName) {
       UI.toast("Name cannot be empty.", "error");
       return;
     }
-    AppState.updateUserName(newName);
+    if (Auth.isAvailable()) {
+      const { error } = await Auth.updateUser({ data: { full_name: newName, name: newName } });
+      if (error) {
+        UI.toast(error.message || "Could not update profile name.", "error");
+        return;
+      }
+    }
+    AppState.updateUserProfileMeta({ name: newName });
     UI.toast("Profile name updated!", "success");
     this.renderMyProfile(document.getElementById("app"));
     this.syncProfileToBackend();
@@ -938,21 +1427,23 @@ const App = {
     }
   },
 
-  // Backs up the student's onboarding profile, shortlist, and roadmap
-  // progress to Supabase (student_profiles table) whenever they're signed
-  // in with an email. Silent, non-blocking — the site never reads this
-  // back out, so a failure here never affects what the student sees.
+  // Backs up the authenticated user's onboarding profile, shortlist, and roadmap
+  // progress to Supabase (student_profiles table), keyed by user_id (UID).
   syncProfileToBackend() {
     const user = AppState.auth.user;
-    if (!Backend.isConnected() || !AppState.auth.isLoggedIn || !user?.email) return;
+    if (!Backend.isConnected() || !AppState.auth.isLoggedIn || !user?.uid || !user?.email) return;
     Backend.studentProfile.save({
+      userId: user.uid,
       email: user.email,
       name: user.name,
+      role: user.role,
+      avatarUrl: user.avatarUrl,
+      loginMethod: user.loginMethod,
       profile: AppState.profile,
       onboardingStep: AppState.onboardingStep,
       bookmarks: AppState.bookmarks,
       roadmapProgress: AppState.roadmapProgress
-    }).catch((err) => console.error("Failed to sync profile to Supabase:", err));
+    }).catch(() => console.error("Failed to sync profile to Supabase."));
   },
 
   toggleInterest(interest) {
@@ -1750,346 +2241,793 @@ const App = {
   },
 
   /* ========================================================================
-     8. SIGN IN & ACCOUNT
+     8. SIGN IN, REGISTRATION, RECOVERY & 2FA
      ======================================================================== */
+  renderAuthNotice() {
+    if (!this.authNotice) return "";
+    const { type = "info", message, resendEmail } = this.authNotice;
+    const cls = type === "error" ? "auth-alert-error" : type === "success" ? "auth-alert-success" : "auth-alert-info";
+    const iconName = type === "error" ? "alertCircle" : type === "success" ? "check" : "info";
+    return `
+      <div class="auth-alert ${cls}" role="${type === "error" ? "alert" : "status"}" aria-live="polite">
+        <span style="flex-shrink: 0; margin-top: 0.05rem;">${UI.icon(iconName, 17)}</span>
+        <div style="flex: 1;">
+          <span>${UI.escapeHtml(message)}</span>
+          ${resendEmail ? `
+            <div style="margin-top: 0.45rem;">
+              <button type="button" class="btn btn-outline btn-sm" onclick="App.handleResendConfirmation('${UI.escapeHtml(resendEmail)}')">
+                Resend confirmation email
+              </button>
+            </div>
+          ` : ""}
+        </div>
+      </div>
+    `;
+  },
+
   renderSignIn(container) {
     const role = this.loginRole || "student";
     const step = this.authStep || "login";
 
+    if (AppState.auth.status === "loading" && step === "login") {
+      this.renderAuthLoadingState(container, "Checking your session...");
+      return;
+    }
+
     container.innerHTML = `
-      <div class="container" style="padding: 3rem 0; display: flex; justify-content: center;">
+      <div class="login-page-wrap">
         <div class="login-shell">
           <div class="login-brand-panel">
-            <div class="brand-icon logo-mark" style="width: 52px; height: 52px; margin-bottom: 1.25rem;">${UI.icon("logoMark", 30)}</div>
-            <h2 style="font-size: 1.6rem; color: #ffffff; margin-bottom: 0.5rem;">CareerMitra</h2>
-            <p style="color: rgba(255,255,255,0.85); font-size: 0.9rem; line-height: 1.6;">
-              India's verified mentor marketplace for polytechnic, diploma, and rural engineering aspirants.
-            </p>
-            <ul style="margin-top: 1.5rem; display: flex; flex-direction: column; gap: 0.75rem; font-size: 0.85rem; color: rgba(255,255,255,0.92); list-style: none;">
-              <li style="display:flex; gap:0.5rem; align-items:center;">${UI.icon("check", 16)} 120+ verified mentors</li>
-              <li style="display:flex; gap:0.5rem; align-items:center;">${UI.icon("check", 16)} Transparent college ROI data</li>
-              <li style="display:flex; gap:0.5rem; align-items:center;">${UI.icon("lock", 16)} Google sign-in &amp; 2FA supported</li>
-            </ul>
+            <div>
+              <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1.4rem;" translate="no">
+                <div class="brand-icon logo-mark" style="width: 46px; height: 46px;">${UI.icon("logoMark", 26)}</div>
+                <div>
+                  <h2 style="font-size: 1.55rem; color: #ffffff; margin: 0;">CareerMitra</h2>
+                  <span style="font-size: 0.76rem; color: rgba(255,255,255,0.8);">Student &amp; Mentor Portal</span>
+                </div>
+              </div>
+              <h3 style="font-size: 1.35rem; color: #ffffff; line-height: 1.3; margin-bottom: 0.65rem;">
+                Verified mentorship &amp; transparent college ROI.
+              </h3>
+              <p style="color: rgba(255,255,255,0.88); font-size: 0.9rem; line-height: 1.6;">
+                India's career guidance platform built for polytechnic, diploma, DSE lateral-entry, and rural engineering aspirants.
+              </p>
+              <ul class="login-brand-benefits">
+                <li>
+                  <span class="login-benefit-icon">${UI.icon("check", 13)}</span>
+                  <span>120+ verified seniors from VJTI, COEP, and SPIT matched to your marks and budget</span>
+                </li>
+                <li>
+                  <span class="login-benefit-icon">${UI.icon("check", 13)}</span>
+                  <span>Transparent college placement CTCs, tuition ROI &amp; MahaDBT/AICTE scholarship matching</span>
+                </li>
+                <li>
+                  <span class="login-benefit-icon">${UI.icon("lock", 13)}</span>
+                  <span>Private UID-scoped profile with Google OAuth &amp; authenticator 2FA support</span>
+                </li>
+              </ul>
+            </div>
+
+            <div class="login-brand-footer">
+              <div class="login-brand-stat">
+                <strong>120+</strong>
+                <span>Verified Mentors</span>
+              </div>
+              <div class="login-brand-stat">
+                <strong>65+</strong>
+                <span>Colleges Tracked</span>
+              </div>
+              <div class="login-brand-stat">
+                <strong>4.8/5</strong>
+                <span>Student Rating</span>
+              </div>
+            </div>
           </div>
 
           <div class="login-form-panel">
-            ${step === "login" ? `
-              <div class="login-role-toggle">
-                <button class="login-role-btn ${role === 'student' ? 'active' : ''}" onclick="App.setLoginRole('student')">${UI.icon("users", 16)} I'm a Student</button>
-                <button class="login-role-btn ${role === 'mentor' ? 'active' : ''}" onclick="App.setLoginRole('mentor')">${UI.icon("headset", 16)} I'm a Mentor</button>
+            ${step === "login" || step === "register" ? `
+              <div class="login-role-toggle" role="group" aria-label="Account role">
+                <button type="button" class="login-role-btn ${role === 'student' ? 'active' : ''}" aria-pressed="${role === 'student'}" onclick="App.setLoginRole('student', '${step}')">
+                  ${UI.icon("users", 16)} I'm a Student
+                </button>
+                <button type="button" class="login-role-btn ${role === 'mentor' ? 'active' : ''}" aria-pressed="${role === 'mentor'}" onclick="App.setLoginRole('mentor', '${step}')">
+                  ${UI.icon("headset", 16)} I'm a Mentor
+                </button>
               </div>
-              ${this.renderLoginForm(role)}
-            ` : step === "forgot" ? this.renderForgotPasswordForm() : step === "firewall" ? this.renderFirewallForm() : this.renderMfaForm()}
+            ` : ""}
+
+            ${this.renderAuthNotice()}
+
+            ${step === "login"
+              ? this.renderLoginForm(role)
+              : step === "register"
+                ? this.renderRegisterForm(role)
+                : step === "forgot"
+                  ? this.renderForgotPasswordForm()
+                  : step === "reset"
+                    ? this.renderResetPasswordForm()
+                    : this.renderMfaForm()}
           </div>
         </div>
       </div>
     `;
   },
 
-  setLoginRole(role) {
-    this.loginRole = role;
-    this.authStep = "login";
+  setLoginRole(role, step = "login") {
+    this.loginRole = role === "mentor" ? "mentor" : "student";
+    this.authStep = step;
+    this.authNotice = null;
     this.renderSignIn(document.getElementById("app"));
+  },
+
+  togglePasswordVisibility(inputId, btnId) {
+    const input = document.getElementById(inputId);
+    const btn = document.getElementById(btnId);
+    if (!input || !btn) return;
+    const isHidden = input.type === "password";
+    input.type = isHidden ? "text" : "password";
+    btn.setAttribute("aria-pressed", String(isHidden));
+    btn.setAttribute("aria-label", isHidden ? "Hide password" : "Show password");
+    btn.innerHTML = UI.icon(isHidden ? "eyeOff" : "eye", 17);
   },
 
   renderLoginForm(role) {
     const isStudent = role === "student";
-    const demoMentors = MENTORS_DATA.filter(m => m.anonymous);
+    const busyAttr = this.authBusy ? "disabled" : "";
+
+    if (AppState.auth.isLoggedIn && AppState.auth.user) {
+      const u = AppState.auth.user;
+      return `
+        <div style="text-align: center; padding: 1rem 0;">
+          <div style="display: flex; justify-content: center; margin-bottom: 1rem;">
+            ${UI.renderUserAvatar(u, 64)}
+          </div>
+          <h2 style="font-size: 1.45rem; margin-bottom: 0.35rem;" translate="no">Signed in as ${UI.escapeHtml(u.name)}</h2>
+          <p style="color: var(--muted-text); font-size: 0.88rem; margin-bottom: 1.5rem;" translate="no">
+            ${UI.escapeHtml(u.email)} &bull; ${UI.escapeHtml(u.role)}
+          </p>
+          <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+            <a href="#/dashboard" class="btn btn-primary" style="width: 100%;">Go to Dashboard</a>
+            <button type="button" class="btn btn-outline" style="width: 100%;" onclick="App.handleSwitchAccount()">
+              Switch to another account
+            </button>
+          </div>
+        </div>
+      `;
+    }
 
     return `
-      <div style="text-align: center; margin-bottom: 1.5rem;">
-        <div class="brand-icon" style="margin: 0 auto 1rem; width: 48px; height: 48px;">${UI.icon(isStudent ? "users" : "headset", 24)}</div>
-        <h2 style="font-size: 1.5rem;">Welcome back${isStudent ? "" : ", Mentor"}</h2>
-        <p style="color: var(--muted-text); font-size: 0.85rem; margin-top: 0.3rem;">
-          ${isStudent ? "Log in to access your shortlist, saved mentors, and verified scholarships." : "Log in to manage your mentor profile, bookings, and student messages."}
+      <div style="margin-bottom: 1.35rem;">
+        <h1 style="font-size: 1.65rem; margin-bottom: 0.3rem;">Welcome back${isStudent ? "" : ", Mentor"}</h1>
+        <p style="color: var(--muted-text); font-size: 0.88rem;">
+          ${isStudent
+            ? "Sign in to access your personalized shortlist, booked mentor calls, and saved roadmap."
+            : "Sign in to your verified mentor account to manage sessions and student guidance."}
         </p>
       </div>
 
-      <button type="button" class="google-btn" style="margin-bottom: 1.25rem;" onclick="App.handleGoogleLogin('${role}');">
+      <button type="button" class="google-btn" style="margin-bottom: 1.25rem;" onclick="App.handleGoogleLogin('${role}');" ${busyAttr}>
         ${UI.icon("google", 18)} Continue with Google
       </button>
 
       <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1.25rem;">
         <div style="flex: 1; height: 1px; background: var(--border);"></div>
-        <span style="font-size: 0.75rem; color: var(--muted-text); text-transform: uppercase;">OR</span>
+        <span style="font-size: 0.74rem; color: var(--muted-text); font-weight: 600; text-transform: uppercase;">Or sign in with email</span>
         <div style="flex: 1; height: 1px; background: var(--border);"></div>
       </div>
 
-      <form onsubmit="event.preventDefault(); App.handlePasswordLogin('${role}');">
-        <div style="margin-bottom: 0.4rem;">
-          <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">Email</label>
+      <form id="login-form" onsubmit="event.preventDefault(); App.handlePasswordLogin('${role}');" novalidate>
+        <div class="auth-field">
+          <label for="login-email">Email address</label>
           <div class="input-with-icon">
             <span class="input-icon">${UI.icon("mail", 16)}</span>
-            <input type="email" id="login-email" class="text-input" placeholder="you@example.com" value="${isStudent ? "student@careermitra.org" : "mentor@careermitra.org"}" oninput="App.validateLoginEmail()" onblur="App.validateLoginEmail()" required>
+            <input
+              type="email"
+              id="login-email"
+              name="email"
+              class="text-input"
+              placeholder="you@example.com"
+              autocomplete="username"
+              spellcheck="false"
+              enterkeyhint="next"
+              aria-invalid="false"
+              data-error="login-email-error"
+              onblur="App.validateLoginEmail(true)"
+              oninput="App.clearFieldError('login-email', 'login-email-error')"
+              required
+            >
           </div>
-          <div id="login-email-error" style="display: none; color: var(--red, #dc2626); font-size: 0.76rem; margin-top: 0.35rem;"></div>
+          <div id="login-email-error" class="auth-field-error"></div>
         </div>
 
-        <details style="margin-bottom: 1.1rem;">
-          <summary style="cursor: pointer; font-size: 0.78rem; color: var(--primary); font-weight: 600; list-style: none; display: flex; align-items: center; gap: 0.3rem;">
-            ${UI.icon("info", 13)} Email guidelines
-          </summary>
-          <ul style="margin: 0.5rem 0 0; padding-left: 1.2rem; font-size: 0.76rem; color: var(--muted-text); line-height: 1.7;">
-            <li>Must be a valid address in the form <code>name@example.com</code></li>
-            <li>No spaces, and only letters, numbers, and <code>. _ % + -</code> before the @</li>
-            <li>Use the same email you originally signed up with</li>
-            <li>College or institutional emails (e.g. <code>@vjti.ac.in</code>) are accepted</li>
-            <li>Not case-sensitive — <code>Name@X.com</code> and <code>name@x.com</code> are the same account</li>
-            <li>Each account needs a unique email — one login per address</li>
-          </ul>
-        </details>
-
-        <div style="margin-bottom: 1rem;">
+        <div class="auth-field">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem;">
-            <label style="font-size: 0.85rem; font-weight: 600;">Password</label>
-            <a href="#" onclick="App.showForgotPassword(); return false;" style="font-size: 0.8rem; color: var(--primary); font-weight: 600;">Forgot password?</a>
+            <label for="login-pwd" style="margin-bottom: 0;">Password</label>
+            <a href="#/forgot-password" onclick="App.showForgotPassword(); return false;" style="font-size: 0.8rem; color: var(--primary); font-weight: 600;">Forgot password?</a>
           </div>
-          <div class="input-with-icon">
+          <div class="input-with-icon input-with-toggle">
             <span class="input-icon">${UI.icon("lock", 16)}</span>
-            <input type="password" id="login-pwd" class="text-input" placeholder="••••••••" value="careermitra2026" required>
+            <input
+              type="password"
+              id="login-pwd"
+              name="password"
+              class="text-input"
+              placeholder="Enter your password"
+              autocomplete="current-password"
+              enterkeyhint="done"
+              aria-invalid="false"
+              data-error="login-pwd-error"
+              onblur="App.validateLoginPassword(true)"
+              oninput="App.clearFieldError('login-pwd', 'login-pwd-error')"
+              required
+            >
+            <button
+              type="button"
+              id="login-pwd-toggle"
+              class="password-toggle-btn"
+              aria-label="Show password"
+              aria-pressed="false"
+              onclick="App.togglePasswordVisibility('login-pwd', 'login-pwd-toggle')"
+            >
+              ${UI.icon("eye", 17)}
+            </button>
           </div>
+          <div id="login-pwd-error" class="auth-field-error"></div>
         </div>
 
-        <label class="checkbox-row">
-          <input type="checkbox" id="login-mfa-toggle">
+        <label class="checkbox-row" for="login-mfa-toggle">
+          <input type="checkbox" id="login-mfa-toggle" name="setup_mfa">
           <span>
-            <strong style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.85rem;">${UI.icon("shield", 13)} Enable two-factor authentication</strong>
-            <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.15rem;">We'll ask for a 6-digit code every time you log in with a password.</span>
+            <strong style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.84rem;">${UI.icon("shield", 13)} Two-factor authentication (2FA)</strong>
+            <span style="display: block; font-size: 0.74rem; color: var(--muted-text); margin-top: 0.15rem;">
+              Enrolled accounts are prompted for a 6-digit authenticator code; check this to configure 2FA after sign-in.
+            </span>
           </span>
         </label>
 
-        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 0.75rem;">
-          Log In
+        <button type="submit" id="login-submit-btn" class="btn btn-primary" style="width: 100%; padding: 0.8rem;" ${busyAttr}>
+          ${this.authBusy ? "Signing in..." : "Sign In"}
         </button>
       </form>
 
-      ${isStudent ? `
-        <p style="text-align: center; font-size: 0.85rem; color: var(--muted-text); margin-top: 1.25rem;">
-          Don't have an account? <a href="#/onboarding" style="color: var(--primary); font-weight: 600;">Create one</a>
+      <p style="text-align: center; font-size: 0.86rem; color: var(--muted-text); margin-top: 1.35rem;">
+        New to CareerMitra? <a href="#/register" onclick="App.showRegister('${role}'); return false;" style="color: var(--primary); font-weight: 700;">Create an account</a>
+      </p>
+    `;
+  },
+
+  renderRegisterForm(role) {
+    const isStudent = role === "student";
+    const busyAttr = this.authBusy ? "disabled" : "";
+
+    return `
+      <div style="margin-bottom: 1.35rem;">
+        <h1 style="font-size: 1.65rem; margin-bottom: 0.3rem;">Create your ${isStudent ? "Student" : "Mentor"} account</h1>
+        <p style="color: var(--muted-text); font-size: 0.88rem;">
+          ${isStudent
+            ? "Save your academic profile, shortlisted colleges, and mentor sessions securely."
+            : "Register as a CareerMitra mentor to connect with diploma & engineering aspirants."}
         </p>
-      ` : `
-        <div style="margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border);">
-          <p style="text-align: center; font-size: 0.8rem; color: var(--muted-text); margin-bottom: 0.85rem;">Or preview as a verified demo mentor</p>
-          <div style="display: flex; flex-direction: column; gap: 0.6rem;">
-            ${demoMentors.map(m => `
-              <button type="button" class="mentor-login-card" onclick="App.handleMentorLogin('${m.id}')">
-                <div class="avatar avatar-${m.accent}" style="width: 38px; height: 38px; font-size: 0.85rem; flex-shrink: 0;">${m.initials}</div>
-                <div style="flex: 1; min-width: 0; text-align: left;">
-                  <strong style="font-size: 0.85rem; display: block;">${m.name}</strong>
-                  <span style="font-size: 0.72rem; color: var(--muted-text);">${m.title}</span>
-                </div>
-                <span style="color: var(--primary); flex-shrink: 0;">${UI.icon("arrowRight", 14)}</span>
-              </button>
-            `).join("")}
+      </div>
+
+      <button type="button" class="google-btn" style="margin-bottom: 1.25rem;" onclick="App.handleGoogleLogin('${role}');" ${busyAttr}>
+        ${UI.icon("google", 18)} Continue with Google
+      </button>
+
+      <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1.25rem;">
+        <div style="flex: 1; height: 1px; background: var(--border);"></div>
+        <span style="font-size: 0.74rem; color: var(--muted-text); font-weight: 600; text-transform: uppercase;">Or register with email</span>
+        <div style="flex: 1; height: 1px; background: var(--border);"></div>
+      </div>
+
+      <form id="register-form" onsubmit="event.preventDefault(); App.handleRegister('${role}');" novalidate>
+        <div class="auth-field">
+          <label for="reg-name">Full name</label>
+          <div class="input-with-icon">
+            <span class="input-icon">${UI.icon("user", 16)}</span>
+            <input
+              type="text"
+              id="reg-name"
+              name="full_name"
+              class="text-input"
+              placeholder="Your full name"
+              autocomplete="name"
+              enterkeyhint="next"
+              aria-invalid="false"
+              data-error="reg-name-error"
+              onblur="App.validateRegisterName(true)"
+              oninput="App.clearFieldError('reg-name', 'reg-name-error')"
+              required
+            >
           </div>
+          <div id="reg-name-error" class="auth-field-error"></div>
         </div>
-      `}
+
+        <div class="auth-field">
+          <label for="reg-email">Email address</label>
+          <div class="input-with-icon">
+            <span class="input-icon">${UI.icon("mail", 16)}</span>
+            <input
+              type="email"
+              id="reg-email"
+              name="email"
+              class="text-input"
+              placeholder="you@example.com"
+              autocomplete="username"
+              spellcheck="false"
+              enterkeyhint="next"
+              aria-invalid="false"
+              data-error="reg-email-error"
+              onblur="App.validateRegisterEmail(true)"
+              oninput="App.clearFieldError('reg-email', 'reg-email-error')"
+              required
+            >
+          </div>
+          <div id="reg-email-error" class="auth-field-error"></div>
+        </div>
+
+        <div class="auth-field">
+          <label for="reg-pwd">Password</label>
+          <span id="reg-pwd-hint" style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-bottom: 0.35rem;">
+            Minimum 8 characters with letters and numbers recommended.
+          </span>
+          <div class="input-with-icon input-with-toggle">
+            <span class="input-icon">${UI.icon("lock", 16)}</span>
+            <input
+              type="password"
+              id="reg-pwd"
+              name="password"
+              class="text-input"
+              placeholder="Create a strong password"
+              autocomplete="new-password"
+              minlength="8"
+              enterkeyhint="done"
+              aria-describedby="reg-pwd-hint"
+              aria-invalid="false"
+              data-error="reg-pwd-error"
+              onblur="App.validateRegisterPassword(true)"
+              oninput="App.clearFieldError('reg-pwd', 'reg-pwd-error')"
+              required
+            >
+            <button
+              type="button"
+              id="reg-pwd-toggle"
+              class="password-toggle-btn"
+              aria-label="Show password"
+              aria-pressed="false"
+              onclick="App.togglePasswordVisibility('reg-pwd', 'reg-pwd-toggle')"
+            >
+              ${UI.icon("eye", 17)}
+            </button>
+          </div>
+          <div id="reg-pwd-error" class="auth-field-error"></div>
+        </div>
+
+        <button type="submit" id="register-submit-btn" class="btn btn-primary" style="width: 100%; padding: 0.8rem; margin-top: 0.4rem;" ${busyAttr}>
+          ${this.authBusy ? "Creating account..." : "Create Account"}
+        </button>
+      </form>
+
+      <p style="text-align: center; font-size: 0.86rem; color: var(--muted-text); margin-top: 1.35rem;">
+        Already have an account? <a href="#/signin" onclick="App.backToLogin(); return false;" style="color: var(--primary); font-weight: 700;">Sign in</a>
+      </p>
     `;
   },
 
   renderForgotPasswordForm() {
+    const busyAttr = this.authBusy ? "disabled" : "";
     return `
-      <div style="text-align: center; margin-bottom: 1.5rem;">
-        <div class="brand-icon" style="margin: 0 auto 1rem; width: 48px; height: 48px;">${UI.icon("mail", 26)}</div>
-        <h2 style="font-size: 1.5rem;">Reset password</h2>
-        <p style="color: var(--muted-text); font-size: 0.85rem; margin-top: 0.3rem;">We'll send you a link to reset it.</p>
+      <div style="margin-bottom: 1.5rem;">
+        <div class="brand-icon" style="margin-bottom: 1rem; width: 46px; height: 46px;">${UI.icon("mail", 24)}</div>
+        <h1 style="font-size: 1.55rem; margin-bottom: 0.3rem;">Reset your password</h1>
+        <p style="color: var(--muted-text); font-size: 0.88rem;">Enter your registered email and we'll send you a secure reset link.</p>
       </div>
 
-      <form onsubmit="event.preventDefault(); App.handleSendResetLink();">
-        <div style="margin-bottom: 1.25rem;">
-          <label style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem;">Email address</label>
+      <form onsubmit="event.preventDefault(); App.handleSendResetLink();" novalidate>
+        <div class="auth-field" style="margin-bottom: 1.25rem;">
+          <label for="reset-email">Email address</label>
           <div class="input-with-icon">
             <span class="input-icon">${UI.icon("mail", 16)}</span>
-            <input type="email" id="reset-email" class="text-input" placeholder="you@example.com" required>
+            <input type="email" id="reset-email" name="email" class="text-input" placeholder="you@example.com" autocomplete="username" spellcheck="false" required>
           </div>
         </div>
-        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 0.75rem;">
-          Send reset link
+        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 0.8rem;" ${busyAttr}>
+          ${this.authBusy ? "Sending reset link..." : "Send reset link"}
         </button>
       </form>
 
       <p style="text-align: center; margin-top: 1.25rem;">
-        <a href="#" onclick="App.backToLogin(); return false;" style="font-size: 0.85rem; color: var(--primary); font-weight: 600;">← Back to log in</a>
+        <a href="#/signin" onclick="App.backToLogin(); return false;" style="font-size: 0.85rem; color: var(--primary); font-weight: 600;">← Back to sign in</a>
       </p>
+    `;
+  },
+
+  renderResetPasswordForm() {
+    const busyAttr = this.authBusy ? "disabled" : "";
+    return `
+      <div style="margin-bottom: 1.5rem;">
+        <div class="brand-icon" style="margin-bottom: 1rem; width: 46px; height: 46px;">${UI.icon("lock", 24)}</div>
+        <h1 style="font-size: 1.55rem; margin-bottom: 0.3rem;">Choose a new password</h1>
+        <p style="color: var(--muted-text); font-size: 0.88rem;">Enter a new password (minimum 8 characters) for your CareerMitra account.</p>
+      </div>
+
+      <form onsubmit="event.preventDefault(); App.handleCompletePasswordReset();" novalidate>
+        <div class="auth-field" style="margin-bottom: 1.25rem;">
+          <label for="new-reset-pwd">New password</label>
+          <div class="input-with-icon input-with-toggle">
+            <span class="input-icon">${UI.icon("lock", 16)}</span>
+            <input type="password" id="new-reset-pwd" name="new_password" class="text-input" placeholder="Minimum 8 characters" autocomplete="new-password" minlength="8" required>
+            <button type="button" id="new-reset-pwd-toggle" class="password-toggle-btn" aria-label="Show password" aria-pressed="false" onclick="App.togglePasswordVisibility('new-reset-pwd', 'new-reset-pwd-toggle')">
+              ${UI.icon("eye", 17)}
+            </button>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 0.8rem;" ${busyAttr}>
+          ${this.authBusy ? "Updating password..." : "Update password"}
+        </button>
+      </form>
     `;
   },
 
   renderMfaForm() {
-    const pending = this.pendingAuth || {};
+    const user = AppState.auth.user || {};
+    const busyAttr = this.authBusy ? "disabled" : "";
     return `
       <div style="text-align: center; margin-bottom: 1.5rem;">
         <div class="brand-icon" style="margin: 0 auto 1rem; width: 48px; height: 48px;">${UI.icon("shield", 26)}</div>
-        <h2 style="font-size: 1.5rem;">Two-factor authentication</h2>
-        <p style="color: var(--muted-text); font-size: 0.85rem; margin-top: 0.3rem;">
-          Enter the 6-digit code we sent to <strong>${pending.email || "your email"}</strong>.
+        <h1 style="font-size: 1.55rem; margin-bottom: 0.3rem;">Two-factor verification</h1>
+        <p style="color: var(--muted-text); font-size: 0.86rem;" translate="no">
+          Enter the 6-digit code from your authenticator app for <strong>${UI.escapeHtml(user.email || "your account")}</strong>.
         </p>
       </div>
 
-      <div class="otp-row">
-        ${[0, 1, 2, 3, 4, 5].map(i => `
-          <input type="text" inputmode="numeric" maxlength="1" class="otp-box" id="otp-${i}"
-            oninput="App.handleOtpInput(${i}, this)" onkeydown="App.handleOtpKeydown(${i}, event)">
-        `).join("")}
-      </div>
+      <form onsubmit="event.preventDefault(); App.handleMfaVerify();">
+        <div class="otp-row">
+          ${[0, 1, 2, 3, 4, 5].map(i => `
+            <input type="text" inputmode="numeric" maxlength="1" class="otp-box" id="otp-${i}" name="otp_${i}" aria-label="Digit ${i + 1}"
+              oninput="App.handleOtpInput(${i}, this)" onkeydown="App.handleOtpKeydown(${i}, event)">
+          `).join("")}
+        </div>
 
-      <button type="button" class="btn btn-primary" style="width: 100%; padding: 0.75rem; margin-bottom: 1rem;" onclick="App.handleMfaVerify();">
-        Verify &amp; Log In
-      </button>
+        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 0.8rem; margin-bottom: 1rem;" ${busyAttr}>
+          ${this.authBusy ? "Verifying..." : "Verify & Continue"}
+        </button>
+      </form>
 
-      <p style="text-align: center; font-size: 0.8rem; color: var(--muted-text);">
-        Didn't get a code? <a href="#" onclick="App.resendMfaCode(); return false;" style="color: var(--primary); font-weight: 600;">Resend</a>
-        &nbsp;&bull;&nbsp;
-        <a href="#" onclick="App.backToLogin(); return false;" style="color: var(--primary); font-weight: 600;">Back to log in</a>
+      <p style="text-align: center; font-size: 0.84rem; color: var(--muted-text);">
+        <a href="#/signin" onclick="App.handleSwitchAccount(); return false;" style="color: var(--primary); font-weight: 600;">Cancel &amp; sign in with another account</a>
       </p>
     `;
   },
 
+  showRegister(role) {
+    this.loginRole = role === "mentor" ? "mentor" : "student";
+    this.authStep = "register";
+    this.authNotice = null;
+    window.location.hash = "#/register";
+  },
+
   showForgotPassword() {
     this.authStep = "forgot";
-    this.renderSignIn(document.getElementById("app"));
+    this.authNotice = null;
+    window.location.hash = "#/forgot-password";
   },
 
   backToLogin() {
     this.authStep = "login";
-    this.pendingAuth = null;
-    this.renderSignIn(document.getElementById("app"));
+    this.authNotice = null;
+    if ((window.location.hash || "#/") !== "#/signin") {
+      window.location.hash = "#/signin";
+    } else {
+      this.renderSignIn(document.getElementById("app"));
+    }
   },
 
-  handleSendResetLink() {
-    const email = document.getElementById("reset-email")?.value.trim();
-    if (!email) {
-      UI.toast("Enter your email first.", "error");
-      return;
+  setFieldError(inputId, errorId, message) {
+    const input = document.getElementById(inputId);
+    const errorEl = document.getElementById(errorId);
+    if (errorEl) {
+      errorEl.textContent = message || "";
+      errorEl.style.display = message ? "block" : "none";
     }
-    if (!this.isValidEmail(email)) {
-      UI.toast("Enter a valid email address, e.g. name@example.com", "error");
-      return;
+    if (input) {
+      input.setAttribute("aria-invalid", message ? "true" : "false");
+      input.classList.toggle("input-invalid", Boolean(message));
+      if (message && errorId) {
+        input.setAttribute("aria-describedby", errorId);
+      } else {
+        const defaultDesc = inputId === "reg-pwd" ? "reg-pwd-hint" : null;
+        if (defaultDesc) input.setAttribute("aria-describedby", defaultDesc);
+        else input.removeAttribute("aria-describedby");
+      }
     }
-    UI.toast(`If an account exists for ${email}, a reset link has been sent.`, "success");
-    this.backToLogin();
   },
 
-  handleGoogleLogin(role) {
-    const isStudent = role === "student";
-    UI.toast("Connecting to Google...", "info");
-    setTimeout(() => {
-      this.completeLogin(
-        isStudent ? "shreay.student@careermitra.org" : "mentor.google@careermitra.org",
-        isStudent ? "Student" : "Mentor",
-        isStudent ? "Shreay" : "Google Mentor",
-        false,
-        null,
-        "Google"
-      );
-    }, 500);
-  },
-
-  handlePasswordLogin(role) {
-    const email = document.getElementById("login-email")?.value.trim();
-    const password = document.getElementById("login-pwd")?.value;
-    const mfaEnabled = !!document.getElementById("login-mfa-toggle")?.checked;
-
-    if (!email || !password) {
-      UI.toast("Enter your email and password.", "error");
-      return;
-    }
-    if (!this.validateLoginEmail()) {
-      UI.toast("That email address doesn't look right — check the guidelines below the field.", "error");
-      return;
-    }
-
-    const isStudent = role === "student";
-    const roleLabel = isStudent ? "Student" : "Mentor";
-    const name = isStudent ? "Shreay" : email.split("@")[0];
-
-    // Every password login passes through the firewall security check first.
-    this.pendingAuth = { email, role: roleLabel, name, mfaEnabled, code: null };
-    this.authStep = "firewall";
-    this.renderSignIn(document.getElementById("app"));
+  clearFieldError(inputId, errorId) {
+    this.setFieldError(inputId, errorId, "");
   },
 
   isValidEmail(email) {
     return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test((email || "").trim());
   },
 
-  validateLoginEmail() {
+  validateLoginEmail(fromBlur = false) {
     const input = document.getElementById("login-email");
-    const errorEl = document.getElementById("login-email-error");
-    if (!input) return true;
-    const value = input.value.trim();
-    const valid = value === "" || this.isValidEmail(value);
-    if (errorEl) {
-      if (!valid) {
-        errorEl.textContent = "Enter a valid email address, e.g. name@example.com";
-        errorEl.style.display = "block";
-      } else {
-        errorEl.style.display = "none";
+    if (!input) return false;
+    const val = input.value.trim();
+    if (!val) {
+      if (fromBlur) this.setFieldError("login-email", "login-email-error", "Please enter your email address.");
+      return false;
+    }
+    if (!this.isValidEmail(val)) {
+      this.setFieldError("login-email", "login-email-error", "Enter a valid email address, e.g. name@example.com.");
+      return false;
+    }
+    this.setFieldError("login-email", "login-email-error", "");
+    return true;
+  },
+
+  validateLoginPassword(fromBlur = false) {
+    const input = document.getElementById("login-pwd");
+    if (!input) return false;
+    const val = input.value;
+    if (!val) {
+      if (fromBlur) this.setFieldError("login-pwd", "login-pwd-error", "Please enter your password.");
+      return false;
+    }
+    this.setFieldError("login-pwd", "login-pwd-error", "");
+    return true;
+  },
+
+  validateRegisterName(fromBlur = false) {
+    const input = document.getElementById("reg-name");
+    if (!input) return false;
+    const val = input.value.trim();
+    if (val.length < 2) {
+      if (fromBlur || val.length > 0) {
+        this.setFieldError("reg-name", "reg-name-error", "Please enter your full name (at least 2 characters).");
       }
+      return false;
     }
-    return valid && value !== "";
+    this.setFieldError("reg-name", "reg-name-error", "");
+    return true;
   },
 
-  renderFirewallForm() {
-    const pending = this.pendingAuth || {};
-    return `
-      <div style="text-align: center; margin-bottom: 1.5rem;">
-        <div class="brand-icon" style="margin: 0 auto 1rem; width: 48px; height: 48px;">${UI.icon("shield", 26)}</div>
-        <h2 style="font-size: 1.5rem;">Security verification</h2>
-        <p style="color: var(--muted-text); font-size: 0.85rem; margin-top: 0.3rem;">
-          For your protection, every login is checked against our firewall before access is granted to authorized users only.
-        </p>
-      </div>
-
-      <div style="background: var(--soft); border-radius: var(--radius-md); padding: 0.9rem 1rem; margin-bottom: 1.25rem; font-size: 0.82rem; display: flex; flex-direction: column; gap: 0.55rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center;"><span>Connection</span><span style="color: var(--primary); font-weight: 600; display: flex; align-items: center; gap: 0.25rem;">${UI.icon("check", 13)} Encrypted (TLS)</span></div>
-        <div style="display: flex; justify-content: space-between; align-items: center;"><span>Request origin</span><span style="color: var(--primary); font-weight: 600; display: flex; align-items: center; gap: 0.25rem;">${UI.icon("check", 13)} Verified</span></div>
-        <div style="display: flex; justify-content: space-between; align-items: center;"><span>Rate limit check</span><span style="color: var(--primary); font-weight: 600; display: flex; align-items: center; gap: 0.25rem;">${UI.icon("check", 13)} Within limits</span></div>
-        <div style="display: flex; justify-content: space-between; align-items: center;"><span>Account</span><span style="color: var(--muted-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px;">${pending.email || ""}</span></div>
-      </div>
-
-      <label class="checkbox-row">
-        <input type="checkbox" id="firewall-confirm-toggle">
-        <span>
-          <strong style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.85rem;">${UI.icon("lock", 13)} I confirm I am an authorized user of this account</strong>
-          <span style="display: block; font-size: 0.75rem; color: var(--muted-text); margin-top: 0.15rem;">Unauthorized access attempts are blocked and logged by our firewall.</span>
-        </span>
-      </label>
-
-      <button type="button" class="btn btn-primary" style="width: 100%; padding: 0.75rem; margin-bottom: 1rem;" onclick="App.handleFirewallContinue();">
-        Continue
-      </button>
-
-      <p style="text-align: center; font-size: 0.8rem;">
-        <a href="#" onclick="App.backToLogin(); return false;" style="color: var(--primary); font-weight: 600;">← Back to log in</a>
-      </p>
-    `;
+  validateRegisterEmail(fromBlur = false) {
+    const input = document.getElementById("reg-email");
+    if (!input) return false;
+    const val = input.value.trim();
+    if (!val) {
+      if (fromBlur) this.setFieldError("reg-email", "reg-email-error", "Please enter your email address.");
+      return false;
+    }
+    if (!this.isValidEmail(val)) {
+      this.setFieldError("reg-email", "reg-email-error", "Enter a valid email address, e.g. name@example.com.");
+      return false;
+    }
+    this.setFieldError("reg-email", "reg-email-error", "");
+    return true;
   },
 
-  handleFirewallContinue() {
-    if (!this.pendingAuth) {
-      this.backToLogin();
-      return;
+  validateRegisterPassword(fromBlur = false) {
+    const input = document.getElementById("reg-pwd");
+    if (!input) return false;
+    const val = input.value;
+    if (!val || val.length < 8) {
+      if (fromBlur || val.length > 0) {
+        this.setFieldError("reg-pwd", "reg-pwd-error", "Password must be at least 8 characters long.");
+      }
+      return false;
     }
-    const confirmed = document.getElementById("firewall-confirm-toggle")?.checked;
-    if (!confirmed) {
-      UI.toast("Please confirm you're an authorized user to continue.", "error");
-      return;
-    }
+    this.setFieldError("reg-pwd", "reg-pwd-error", "");
+    return true;
+  },
 
-    if (this.pendingAuth.mfaEnabled) {
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-      this.pendingAuth.code = code;
-      UI.toast(`Demo mode — your 6-digit code is ${code}`, "info");
-      this.authStep = "mfa";
+  async handleGoogleLogin(role) {
+    if (this.authBusy) return;
+    this.authBusy = true;
+    this.authNotice = { type: "info", message: "Redirecting to Google sign-in..." };
+    this.renderSignIn(document.getElementById("app"));
+
+    try {
+      const { error } = await Auth.signInWithGoogle(role);
+      if (error) {
+        const msg = String(error.message || "");
+        const providerDisabled = /provider is not enabled|unsupported provider/i.test(msg);
+        this.authNotice = {
+          type: "error",
+          message: providerDisabled
+            ? "Google OAuth is not yet enabled in this Supabase project. Enable Google under Supabase Dashboard → Authentication → Providers → Google, or sign in with Email & Password below."
+            : (msg || "Could not start Google sign-in. Please try again.")
+        };
+        this.authBusy = false;
+        this.renderSignIn(document.getElementById("app"));
+      }
+    } catch {
+      this.authNotice = { type: "error", message: "Unable to connect to Google authentication right now." };
+      this.authBusy = false;
       this.renderSignIn(document.getElementById("app"));
-    } else {
-      const { email, role, name } = this.pendingAuth;
-      this.completeLogin(email, role, name, false);
     }
+  },
+
+  async handlePasswordLogin(role) {
+    const emailOk = this.validateLoginEmail(true);
+    const pwdOk = this.validateLoginPassword(true);
+    if (!emailOk || !pwdOk) {
+      const firstInvalid = document.querySelector("#login-form [aria-invalid='true']");
+      if (firstInvalid) firstInvalid.focus();
+      return;
+    }
+
+    const email = document.getElementById("login-email").value.trim().toLowerCase();
+    const password = document.getElementById("login-pwd").value;
+    const setupMfa = !!document.getElementById("login-mfa-toggle")?.checked;
+
+    this.authBusy = true;
+    this.authNotice = null;
+    this.redirectToMfaSetup = setupMfa;
+    this.renderSignIn(document.getElementById("app"));
+
+    try {
+      const { data, error } = await Auth.signInWithPassword({ email, password });
+      this.authBusy = false;
+
+      if (error) {
+        const msg = String(error.message || "");
+        const unconfirmed = /email not confirmed/i.test(msg);
+        this.redirectToMfaSetup = false;
+        this.authNotice = {
+          type: "error",
+          message: unconfirmed
+            ? `Please confirm ${email} using the verification link sent to your inbox before signing in.`
+            : (/invalid login credentials/i.test(msg)
+              ? "Incorrect email or password. Please check your credentials and try again."
+              : (msg || "Sign-in failed. Please try again.")),
+          resendEmail: unconfirmed ? email : null
+        };
+        this.renderSignIn(document.getElementById("app"));
+        return;
+      }
+
+      if (data?.session) {
+        await this.hydrateAuthSession(data.session, "SIGNED_IN");
+        this.handleRoute();
+      }
+    } catch {
+      this.authBusy = false;
+      this.redirectToMfaSetup = false;
+      this.authNotice = { type: "error", message: "Network error while signing in. Please try again." };
+      this.renderSignIn(document.getElementById("app"));
+    }
+  },
+
+  async handleRegister(role) {
+    const nameOk = this.validateRegisterName(true);
+    const emailOk = this.validateRegisterEmail(true);
+    const pwdOk = this.validateRegisterPassword(true);
+    if (!nameOk || !emailOk || !pwdOk) {
+      const firstInvalid = document.querySelector("#register-form [aria-invalid='true']");
+      if (firstInvalid) firstInvalid.focus();
+      return;
+    }
+
+    const name = document.getElementById("reg-name").value.trim();
+    const email = document.getElementById("reg-email").value.trim().toLowerCase();
+    const password = document.getElementById("reg-pwd").value;
+    const roleLabel = role === "mentor" ? "Mentor" : "Student";
+
+    this.authBusy = true;
+    this.authNotice = null;
+    this.renderSignIn(document.getElementById("app"));
+
+    try {
+      const { data, error } = await Auth.signUp({ email, password, name, role: roleLabel });
+      this.authBusy = false;
+
+      if (error) {
+        this.authNotice = {
+          type: "error",
+          message: error.message || "Could not create your account. Please try again."
+        };
+        this.renderSignIn(document.getElementById("app"));
+        return;
+      }
+
+      // Supabase returns an empty identities array if the email is already registered when confirmation is on
+      if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        this.authStep = "login";
+        this.authNotice = {
+          type: "info",
+          message: `An account with ${email} already exists. Please sign in or reset your password.`
+        };
+        window.location.hash = "#/signin";
+        return;
+      }
+
+      if (data?.session) {
+        await this.hydrateAuthSession(data.session, "SIGNED_IN");
+        UI.toast(`Welcome to CareerMitra, ${name}!`, "success");
+        this.handleRoute();
+      } else {
+        this.authStep = "login";
+        this.authNotice = {
+          type: "success",
+          message: `Account created for ${name}! Check ${email} for a confirmation link, then sign in.`,
+          resendEmail: email
+        };
+        window.location.hash = "#/signin";
+      }
+    } catch {
+      this.authBusy = false;
+      this.authNotice = { type: "error", message: "Network error while creating your account. Please try again." };
+      this.renderSignIn(document.getElementById("app"));
+    }
+  },
+
+  async handleResendConfirmation(email) {
+    if (!email) return;
+    const { error } = await Auth.resendConfirmation(email);
+    if (error) {
+      UI.toast(error.message || "Could not resend confirmation email.", "error");
+      return;
+    }
+    UI.toast(`Confirmation link sent to ${email}.`, "success");
+  },
+
+  async handleSendResetLink() {
+    const email = document.getElementById("reset-email")?.value.trim().toLowerCase();
+    if (!email || !this.isValidEmail(email)) {
+      this.authNotice = { type: "error", message: "Enter a valid email address, e.g. name@example.com." };
+      this.renderSignIn(document.getElementById("app"));
+      return;
+    }
+
+    this.authBusy = true;
+    this.renderSignIn(document.getElementById("app"));
+    const { error } = await Auth.resetPasswordForEmail(email);
+    this.authBusy = false;
+
+    if (error) {
+      this.authNotice = { type: "error", message: error.message || "Could not send reset email." };
+      this.renderSignIn(document.getElementById("app"));
+      return;
+    }
+
+    this.authStep = "login";
+    this.authNotice = {
+      type: "success",
+      message: `If an account exists for ${email}, a password reset link has been sent to your inbox.`
+    };
+    window.location.hash = "#/signin";
+  },
+
+  async handleCompletePasswordReset() {
+    const newPassword = document.getElementById("new-reset-pwd")?.value || "";
+    if (newPassword.length < 8) {
+      this.authNotice = { type: "error", message: "Password must be at least 8 characters long." };
+      this.renderSignIn(document.getElementById("app"));
+      return;
+    }
+
+    this.authBusy = true;
+    this.renderSignIn(document.getElementById("app"));
+    const { error } = await Auth.updateUser({ password: newPassword });
+    this.authBusy = false;
+
+    if (error) {
+      this.authNotice = { type: "error", message: error.message || "Could not update password." };
+      this.renderSignIn(document.getElementById("app"));
+      return;
+    }
+
+    this.isPasswordRecoveryMode = false;
+    this.authStep = "login";
+    this.authNotice = { type: "success", message: "Your password has been updated." };
+    UI.toast("Password updated successfully!", "success");
+    window.location.hash = AppState.auth.isLoggedIn ? "#/dashboard" : "#/signin";
   },
 
   handleOtpInput(index, el) {
-    // keep digits only, then auto-advance to the next box
     el.value = el.value.replace(/[^0-9]/g, "").slice(0, 1);
     if (el.value && index < 5) {
       const next = document.getElementById(`otp-${index + 1}`);
@@ -2104,51 +3042,36 @@ const App = {
     }
   },
 
-  resendMfaCode() {
-    if (!this.pendingAuth) return;
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    this.pendingAuth.code = code;
-    UI.toast(`Demo mode — your new code is ${code}`, "info");
-  },
-
-  handleMfaVerify() {
-    if (!this.pendingAuth) {
+  async handleMfaVerify() {
+    const factorId = AppState.auth.user?.mfaFactorId;
+    if (!factorId) {
       this.backToLogin();
       return;
     }
     const entered = [0, 1, 2, 3, 4, 5].map(i => document.getElementById(`otp-${i}`)?.value || "").join("");
     if (entered.length < 6) {
-      UI.toast("Enter all 6 digits.", "error");
+      this.authNotice = { type: "error", message: "Enter all 6 digits from your authenticator app." };
+      this.renderSignIn(document.getElementById("app"));
       return;
     }
-    if (entered !== this.pendingAuth.code) {
-      UI.toast("Incorrect code. Please try again.", "error");
-      return;
-    }
-    const { email, role, name } = this.pendingAuth;
-    this.completeLogin(email, role, name, true);
-  },
 
-  completeLogin(email, role, name, mfaEnabled, customMessage, method) {
-    AppState.login(email, role, name, mfaEnabled, method || "Email & Password");
-    this.pendingAuth = null;
+    this.authBusy = true;
+    this.renderSignIn(document.getElementById("app"));
+    const { error } = await Auth.mfa.challengeAndVerify(factorId, entered);
+    this.authBusy = false;
+
+    if (error) {
+      this.authNotice = { type: "error", message: error.message || "Incorrect verification code. Please try again." };
+      this.renderSignIn(document.getElementById("app"));
+      return;
+    }
+
+    AppState.setMfaState({ enabled: true, factorId, requiresChallenge: false });
     this.authStep = "login";
-    UI.toast(customMessage || `Welcome back, ${name}!`, "success");
-    window.location.hash = "#/mentors";
-    this.syncProfileToBackend();
-  },
-
-  handleMentorLogin(mentorId) {
-    const mentor = MENTORS_DATA.find(m => m.id === mentorId);
-    if (!mentor) return;
-    this.completeLogin(
-      `${mentor.id}@careermitra.org`,
-      "Mentor",
-      mentor.name,
-      false,
-      `Signed in as ${mentor.name} (Verified Mentor Demo)`,
-      "Demo Account"
-    );
+    this.authNotice = null;
+    UI.toast(`Welcome back, ${AppState.auth.user?.name || ""}!`, "success");
+    window.location.hash = this.postLoginHash || "#/dashboard";
+    this.postLoginHash = null;
   },
 
   /* ========================================================================
@@ -2221,7 +3144,7 @@ const App = {
           </div>
         </div>
 
-        <!-- Learn More Accordion: Website Info / Team / Problems Solved -->
+        <!-- Learn More Accordion: Website Info / Problems Solved -->
         <h2 style="font-size: 1.5rem; margin: 2.5rem 0 1rem;">Learn More</h2>
         <div style="display: flex; flex-direction: column; gap: 1rem;">
           ${this.renderAboutAccordionItem(0, "Complete Website Information", "info",
@@ -2248,22 +3171,6 @@ const App = {
             <p style="color: var(--muted-text); font-size: 0.85rem; line-height: 1.6;">
               College fee, placement, and cutoff figures are cross-checked against NIRF and state CET published data; mentors are manually verified before being listed; scholarship details are checked against the National Scholarship Portal, MahaDBT, and each program's official site.
             </p>`
-          )}
-
-          ${this.renderAboutAccordionItem(1, "Meet the Team", "users",
-            `<p style="color: var(--muted-text); line-height: 1.6; font-size: 0.88rem; margin-bottom: 1.25rem;">
-              A 4-person team spanning product research, frontend, data, and backend engineering — built for a hackathon, kept running like a real product.
-            </p>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem;">
-              ${TEAM_MEMBERS.map(t => `
-                <div style="text-align: center; padding: 1.25rem; background: var(--soft); border-radius: var(--radius-md);">
-                  <div class="avatar avatar-emerald" style="margin: 0 auto 0.75rem; width: 52px; height: 52px; font-size: 1.1rem;">${t.initials || 'CM'}</div>
-                  <h4 style="font-size: 1rem;">${t.role}</h4>
-                  <span style="font-size: 0.8rem; color: var(--primary); font-weight: 600;">${t.lead}</span>
-                  <p style="color: var(--muted-text); font-size: 0.8rem; margin-top: 0.4rem;">${t.bio || t.desc}</p>
-                </div>
-              `).join('')}
-            </div>`
           )}
 
           ${this.renderAboutAccordionItem(2, "Problems We've Solved", "shield",
@@ -2713,9 +3620,16 @@ const App = {
     document.getElementById("booking-modal").classList.remove("open");
     UI.toast(`Session confirmed with ${mentor.name}! Check 'Your Scheduled Calls'.`, "success");
 
-    // Mirror the booking into Supabase so it shows up in the backend table
-    Backend.bookings.add({ mentorId, mentorName: mentor.name, slot, type, topic, status: "Confirmed" })
-      .catch((err) => console.error("Failed to sync booking to Supabase:", err));
+    // Mirror the booking into Supabase so it shows up in the user's bookings table
+    Backend.bookings.add({
+      userId: AppState.auth.user?.uid || null,
+      mentorId,
+      mentorName: mentor.name,
+      slot,
+      type,
+      topic,
+      status: "Confirmed"
+    }).catch(() => console.error("Failed to sync booking to Supabase."));
 
     // Re-render mentors page if active
     if (window.location.hash.startsWith("#/mentors")) {
@@ -2804,12 +3718,31 @@ const App = {
     this.syncProfileToBackend();
   },
 
-  handleLogout() {
+  async handleLogout() {
     const name = AppState.auth.user?.name || "";
-    AppState.logout();
+    this.mfaEnrollData = null;
+    this.postLoginHash = null;
+    this.redirectToMfaSetup = false;
+    this.authStep = "login";
+    this.authNotice = { type: "info", message: "You have been signed out cleanly." };
+    await Auth.signOut();
+    AppState.clearSession();
     UI.toast(`Signed out${name ? ` — see you soon, ${name}!` : ""}`, "info");
-    window.location.hash = "#/";
-    this.handleRoute();
+    window.location.hash = "#/signin";
+  },
+
+  async handleSwitchAccount() {
+    this.mfaEnrollData = null;
+    this.postLoginHash = null;
+    this.redirectToMfaSetup = false;
+    this.authStep = "login";
+    this.authNotice = {
+      type: "info",
+      message: "Signed out of the previous account. Sign in with another Student or Mentor account."
+    };
+    await Auth.signOut();
+    AppState.clearSession();
+    window.location.hash = "#/signin";
   },
 
   toggleDropdown(id) {

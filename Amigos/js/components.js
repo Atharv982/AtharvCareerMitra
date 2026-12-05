@@ -3,6 +3,39 @@
  */
 
 const UI = {
+  escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  },
+
+  renderUserAvatar(user, sizePx = 28, extraClass = "") {
+    const initials = UI.escapeHtml(user?.avatar || "U");
+    const name = UI.escapeHtml(user?.name || "User");
+    const avatarUrl = String(user?.avatarUrl || "").trim();
+    const safeStyle = `width: ${sizePx}px; height: ${sizePx}px; font-size: ${Math.max(11, Math.round(sizePx * 0.4))}px; flex-shrink: 0;`;
+
+    if (avatarUrl) {
+      return `
+        <span class="avatar-frame ${extraClass}" style="${safeStyle}" translate="no">
+          <img
+            src="${UI.escapeHtml(avatarUrl)}"
+            alt="${name}"
+            referrerpolicy="no-referrer"
+            class="avatar-photo"
+            onerror="this.style.display='none'; if(this.nextElementSibling){this.nextElementSibling.style.display='grid';}"
+          >
+          <span class="avatar avatar-emerald" style="width: 100%; height: 100%; font-size: inherit; display: none;">${initials}</span>
+        </span>
+      `;
+    }
+
+    return `<span class="avatar avatar-emerald ${extraClass}" style="${safeStyle}" translate="no">${initials}</span>`;
+  },
+
   // SVG Icons helper
   icon(name, size = 18) {
     const icons = {
@@ -30,6 +63,12 @@ const UI = {
       mail: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>`,
       lock: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
       smartphone: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><path d="M12 18h.01"/></svg>`,
+      eye: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`,
+      eyeOff: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>`,
+      user: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
+      logOut: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>`,
+      layoutDashboard: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>`,
+      alertCircle: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>`,
       google: `<svg width="${size}" height="${size}" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.9 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.1 8 3l6-6C34.6 6.1 29.6 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.6 15.9 18.9 13 24 13c3.1 0 5.8 1.1 8 3l6-6C34.6 6.1 29.6 4 24 4c-7.5 0-14 4.2-17.7 10.7z"/><path fill="#4CAF50" d="M24 44c5.5 0 10.4-1.9 14.2-5.1l-6.6-5.6C29.6 34.9 26.9 36 24 36c-5.3 0-9.7-3.1-11.3-7.9l-6.6 5.1C9.9 39.7 16.4 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.4-2.3 4.4-4.3 5.8l6.6 5.6C41.4 36.6 44 30.9 44 24c0-1.3-.1-2.7-.4-3.5z"/></svg>`,
       logoMark: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><path d="M12 3L22 8L12 13L2 8L12 3Z" fill="white"/><path d="M6.5 9.6V14C6.5 15.66 8.96 17 12 17C15.04 17 17.5 15.66 17.5 14V9.6L12 12.3L6.5 9.6Z" fill="white" fill-opacity="0.82"/><path d="M21 8V13.5" stroke="white" stroke-width="1.3" stroke-linecap="round"/><circle cx="21" cy="14.3" r="1.1" fill="#fbbf24"/><path d="M5 2.2L5.6 3.6L7 4.2L5.6 4.8L5 6.2L4.4 4.8L3 4.2L4.4 3.6L5 2.2Z" fill="#fbbf24"/></svg>`
     };
@@ -64,7 +103,7 @@ const UI = {
       <span style="color: ${type === 'success' ? '#10b981' : type === 'error' ? '#ef4444' : '#0284c7'};">
         ${UI.icon(type === 'success' ? 'check' : 'info', 18)}
       </span>
-      <span>${message}</span>
+      <span>${UI.escapeHtml(message)}</span>
     `;
     container.appendChild(toast);
     setTimeout(() => {
@@ -84,12 +123,12 @@ const UI = {
     return `
       <header class="header">
         <div class="container header-inner">
-          <a href="#/" class="brand">
+          <a href="#/" class="brand" translate="no">
             <span class="brand-icon logo-mark">${UI.icon("logoMark", 22)}</span>
             <span>CareerMitra</span>
           </a>
 
-          <nav class="nav-links">
+          <nav class="nav-links" aria-label="Primary">
             <div class="nav-dropdown">
               <a href="#/mentors" class="nav-link ${currentRoute.startsWith('#/mentors') ? 'active' : ''}">
                 ${UI.icon("users", 16)} Mentors ${UI.icon("chevronDown", 12)}
@@ -147,22 +186,9 @@ const UI = {
                 About ${UI.icon("chevronDown", 12)}
               </a>
               <div class="nav-dropdown-menu">
-                <div class="nav-dropdown-heading">Who we are, who runs it, and what we've fixed.</div>
+                <div class="nav-dropdown-heading">Who we are and what problems we solve.</div>
                 ${UI.megaMenuItem("info", "About CareerMitra", "Our mission, focus areas, and impact stats.", "#/about", "App.aboutAutoExpand=0;")}
-                ${UI.megaMenuItem("users", "Meet the Team", "The people behind the mentor vetting & data.", "#/team")}
                 ${UI.megaMenuItem("shield", "Problems We've Solved", "3 real problems this platform was built to fix.", "#/about", "App.aboutAutoExpand=2;")}
-              </div>
-            </div>
-
-            <div class="nav-dropdown">
-              <a href="#/reviews" class="nav-link ${currentRoute === '#/reviews' ? 'active' : ''}">
-                Reviews ${UI.icon("chevronDown", 12)}
-              </a>
-              <div class="nav-dropdown-menu">
-                <div class="nav-dropdown-heading">Real, non-anonymous feedback from students.</div>
-                ${UI.megaMenuItem("star", "All Reviews", "Read all student testimonials and outcomes.", "#/reviews")}
-                ${UI.megaMenuItem("message", "Write a Review", "Share your own experience — saved live.", "#/reviews", "setTimeout(() => document.getElementById('write-review-form')?.scrollIntoView({behavior:'smooth', block:'start'}), 80);")}
-                ${UI.megaMenuItem("filter", "Rating Breakdown", "See the 5-star to 1-star ratings chart.", "#/reviews", "setTimeout(() => document.getElementById('rating-chart')?.scrollIntoView({behavior:'smooth', block:'start'}), 80);")}
               </div>
             </div>
 
@@ -180,53 +206,70 @@ const UI = {
           </nav>
 
           <div class="nav-actions">
-            <label class="header-language-select" title="Choose primary guidance language">
+            <label class="header-language-select" for="header-language-select" title="Choose primary guidance language">
               <span>${UI.icon("message", 15)}</span>
-              <select aria-label="Choose primary guidance language" onchange="App.setPrimaryLanguage(this.value)">
+              <select id="header-language-select" name="header_language" aria-label="Choose primary guidance language" onchange="App.setPrimaryLanguage(this.value)">
                 ${LANGUAGE_OPTIONS.map(lang => `
                   <option value="${lang.name}" ${AppState.profile.language === lang.name ? 'selected' : ''}>${lang.name}</option>
                 `).join('')}
               </select>
             </label>
 
-            <button id="theme-toggle-btn" class="icon-btn" title="Toggle Theme" aria-label="Toggle Theme">
+            <button id="theme-toggle-btn" type="button" class="icon-btn" title="Toggle Theme" aria-label="Toggle Theme">
               ${UI.icon(isDark ? "sun" : "moon", 18)}
             </button>
 
-            ${AppState.auth.isLoggedIn ? `
+            ${AppState.auth.status === "loading" ? `
+              <div class="auth-loading-pill" aria-live="polite" aria-label="Checking session">
+                <span class="auth-spinner-dot"></span>
+                <span>Loading...</span>
+              </div>
+            ` : (AppState.auth.isLoggedIn && user) ? `
               <div class="nav-dropdown" id="account-nav-dropdown">
-                <button type="button" class="btn btn-sm btn-outline nav-dropdown-trigger" style="display: flex; align-items: center; gap: 0.5rem; border-radius: 9999px; padding: 0.3rem 0.8rem 0.3rem 0.35rem;" onclick="App.toggleDropdown('account-nav-dropdown')" aria-haspopup="true" aria-expanded="false">
-                  <span class="avatar avatar-emerald" style="width: 26px; height: 26px; font-size: 0.75rem;">${user.avatar}</span>
-                  <span style="font-size: 0.85rem; font-weight: 600;">${user.name} <span style="color: var(--muted-text); font-weight: 500;">(${user.role})</span></span>
+                <button type="button" class="btn btn-sm btn-outline nav-dropdown-trigger account-pill-trigger" onclick="App.toggleDropdown('account-nav-dropdown')" aria-haspopup="true" aria-expanded="false" aria-controls="account-dropdown-menu">
+                  ${UI.renderUserAvatar(user, 28)}
+                  <span class="account-pill-label" translate="no">
+                    <strong>${UI.escapeHtml(user.name)}</strong>
+                    <span class="account-pill-role">(${UI.escapeHtml(user.role)})</span>
+                  </span>
                   ${UI.icon("chevronDown", 12)}
                 </button>
-                <div class="nav-dropdown-menu" style="right: 0; left: auto; min-width: 260px;">
-                  <div style="padding: 0.7rem 0.6rem; border-bottom: 1px solid var(--border); margin-bottom: 0.3rem;">
-                    <div style="display: flex; align-items: center; gap: 0.65rem;">
-                      <span class="avatar avatar-emerald" style="width: 40px; height: 40px; font-size: 1rem; flex-shrink: 0;">${user.avatar}</span>
-                      <div style="min-width: 0;">
-                        <strong style="display: block; font-size: 0.92rem;">${user.name}</strong>
-                        <span style="display: block; font-size: 0.75rem; color: var(--muted-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${user.email}</span>
+                <div id="account-dropdown-menu" class="nav-dropdown-menu account-dropdown-menu">
+                  <div class="account-dropdown-header" translate="no">
+                    <div style="display: flex; align-items: center; gap: 0.7rem;">
+                      ${UI.renderUserAvatar(user, 42)}
+                      <div style="min-width: 0; flex: 1;">
+                        <strong style="display: block; font-size: 0.94rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${UI.escapeHtml(user.name)}</strong>
+                        <span style="display: block; font-size: 0.75rem; color: var(--muted-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${UI.escapeHtml(user.email)}</span>
                       </div>
                     </div>
-                    <span class="badge badge-emerald" style="margin-top: 0.55rem; font-size: 0.68rem;">${user.role}</span>
-                    ${user.mfaEnabled ? `<span class="badge badge-sky" style="margin-top: 0.55rem; margin-left: 0.35rem; font-size: 0.68rem;">${UI.icon("shield", 11)} 2FA On</span>` : ""}
+                    <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.6rem;">
+                      <span class="badge badge-emerald" style="font-size: 0.68rem;">${UI.escapeHtml(user.role)}</span>
+                      ${user.mfaEnabled ? `<span class="badge badge-sky" style="font-size: 0.68rem;">${UI.icon("shield", 11)} 2FA On</span>` : ""}
+                    </div>
                   </div>
+                  ${UI.megaMenuItem("layoutDashboard", "Dashboard", "Your shortlist, booked calls, and roadmap overview.", "#/dashboard")}
                   ${UI.megaMenuItem("target", "Career Profile", "Your academic details, skills & matching priority.", "#/career-profile")}
-                  ${UI.megaMenuItem("info", "My Profile", "Account details, security, and password settings.", "#/my-profile")}
-                  ${UI.megaMenuItem("users", "Switch Account", "Sign in as a different student or mentor.", "#/signin")}
-                  <a href="#/" class="nav-dropdown-item" onclick="App.handleLogout(); return false;">
-                    <span class="nav-dropdown-item-icon">${UI.icon("arrowRight", 16)}</span>
+                  ${UI.megaMenuItem("user", "My Profile", "Account details, security, and 2FA settings.", "#/my-profile")}
+                  <a href="#/signin" class="nav-dropdown-item" onclick="App.handleSwitchAccount(); return false;">
+                    <span class="nav-dropdown-item-icon">${UI.icon("users", 16)}</span>
                     <span>
-                      <strong style="display: block; font-size: 0.85rem;">Log Out</strong>
-                      <span style="display: block; font-size: 0.72rem; color: var(--muted-text);">End your current session on this device.</span>
+                      <strong style="display: block; font-size: 0.85rem;">Switch Account</strong>
+                      <span style="display: block; font-size: 0.72rem; color: var(--muted-text); margin-top: 0.1rem; line-height: 1.35;">Sign in as a different student or mentor.</span>
+                    </span>
+                  </a>
+                  <a href="#/signin" class="nav-dropdown-item account-logout-item" onclick="App.handleLogout(); return false;">
+                    <span class="nav-dropdown-item-icon" style="color: var(--rose);">${UI.icon("logOut", 16)}</span>
+                    <span>
+                      <strong style="display: block; font-size: 0.85rem; color: var(--rose);">Log Out</strong>
+                      <span style="display: block; font-size: 0.72rem; color: var(--muted-text); margin-top: 0.1rem; line-height: 1.35;">End your current session on this device.</span>
                     </span>
                   </a>
                 </div>
               </div>
             ` : `
               <a href="#/signin" class="btn btn-outline btn-sm">Sign In</a>
-              <a href="#/onboarding" class="btn btn-primary btn-sm">Get Started</a>
+              <a href="#/register" class="btn btn-primary btn-sm">Get Started</a>
             `}
           </div>
         </div>
@@ -236,7 +279,7 @@ const UI = {
           <a href="#/colleges" class="btn btn-sm ${currentRoute.startsWith('#/colleges') ? 'btn-primary' : 'btn-outline'}">Colleges</a>
           <a href="#/opportunities" class="btn btn-sm ${currentRoute.startsWith('#/opportunities') ? 'btn-primary' : 'btn-outline'}">Scholarships</a>
           <a href="#/roadmap" class="btn btn-sm ${currentRoute.startsWith('#/roadmap') ? 'btn-primary' : 'btn-outline'}">Roadmap</a>
-          <a href="#/onboarding" class="btn btn-sm btn-outline">Profile Wizard</a>
+          <a href="${AppState.auth.isLoggedIn ? '#/dashboard' : '#/signin'}" class="btn btn-sm ${['#/dashboard', '#/signin', '#/register'].includes(currentRoute) ? 'btn-primary' : 'btn-outline'}">${AppState.auth.isLoggedIn ? 'Dashboard' : 'Sign In'}</a>
         </div>
       </header>
     `;
@@ -249,7 +292,7 @@ const UI = {
         <div class="container">
           <div class="footer-grid">
             <div class="footer-col">
-              <div class="brand" style="margin-bottom: 1rem;">
+              <div class="brand" style="margin-bottom: 1rem;" translate="no">
                 <span class="brand-icon logo-mark">${UI.icon("logoMark", 20)}</span>
                 <span>CareerMitra</span>
               </div>
@@ -268,7 +311,7 @@ const UI = {
                 <li><a href="#/colleges">Compare Colleges</a></li>
                 <li><a href="#/opportunities">Scholarships & Grants</a></li>
                 <li><a href="#/roadmap">Career Pathway Graph</a></li>
-                <li><a href="#/onboarding">Profile Assessment</a></li>
+                <li><a href="#/dashboard">Dashboard</a></li>
               </ul>
             </div>
 
@@ -287,12 +330,11 @@ const UI = {
               <h4>Company & Support</h4>
               <ul>
                 <li><a href="#/about">About CareerMitra</a></li>
-                <li><a href="#/reviews">Student Testimonials</a></li>
                 <li><a href="#/help">Help Center & FAQ</a></li>
                 <li><a href="#/customer-care">Customer Care</a></li>
                 <li><a href="#/customer-support">Customer Support</a></li>
-                <li><a href="#/team">Project Team</a></li>
-                <li><a href="#/signin">Student Login</a></li>
+                <li><a href="#/signin">Sign In</a></li>
+                <li><a href="#/register">Create Account</a></li>
               </ul>
             </div>
           </div>
@@ -377,7 +419,6 @@ const UI = {
     const isDiploma = profile.qualification === "Polytechnic Diploma";
     const isBookmarked = AppState.isBookmarked(college.id);
 
-    // Compatibility check
     let compatBadge = "";
     if (isDiploma && !college.acceptsDiplomaLateral) {
       compatBadge = `<span class="badge badge-amber" style="font-size: 0.7rem;">Regular 4-Yr (No Direct DSE)</span>`;

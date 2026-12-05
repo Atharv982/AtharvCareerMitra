@@ -1,68 +1,120 @@
 /**
- * CareerMitra - State Management & Storage
+ * CareerMitra - UID-Scoped State Management & Storage
  */
 
 const STORAGE_KEYS = {
-  PROFILE: "careermitra_profile",
-  BOOKINGS: "careermitra_bookings",
-  BOOKMARKS: "careermitra_bookmarks",
-  MESSAGES: "careermitra_messages",
-  AUTH: "careermitra_auth_user",
   THEME: "careermitra_theme",
-  ONBOARDING_STEP: "careermitra_onboarding_step",
-  ROADMAP_PROGRESS: "careermitra_roadmap_progress"
+  GUEST_LANGUAGE: "careermitra_guest_language",
+  USER_STATE_PREFIX: "careermitra_user_state_",
+  LEGACY_KEYS: [
+    "careermitra_profile",
+    "careermitra_bookings",
+    "careermitra_bookmarks",
+    "careermitra_messages",
+    "careermitra_auth_user",
+    "careermitra_onboarding_step",
+    "careermitra_roadmap_progress"
+  ]
 };
+
+function computeInitials(name, email) {
+  const source = String(name || "").trim();
+  if (source) {
+    const parts = source.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+    }
+    return source.slice(0, 2).toUpperCase();
+  }
+  const emailSource = String(email || "").trim();
+  return emailSource ? emailSource[0].toUpperCase() : "U";
+}
 
 class StateManager {
   constructor() {
     this.listeners = new Set();
-    this.profile = this.normalizeProfile(this.load(STORAGE_KEYS.PROFILE, INITIAL_PROFILE));
-    this.bookings = this.load(STORAGE_KEYS.BOOKINGS, [
-      {
-        id: "bkg-101",
-        mentorId: "aarti-deshmukh",
-        mentorName: "Aarti Deshmukh",
-        date: "2026-09-04",
-        slot: "Today, 7:30 PM",
-        type: "20-Min Video Call (Google Meet)",
-        topic: "DSE CAP preference filling advice for VJTI vs SPIT",
-        status: "Confirmed",
-        bookedAt: new Date().toISOString()
-      }
-    ]);
-    this.bookmarks = this.load(STORAGE_KEYS.BOOKMARKS, ["vjti-mumbai", "coep-pune"]);
-    this.messages = this.load(STORAGE_KEYS.MESSAGES, {
-      "aarti-deshmukh": [
-        { sender: "mentor", text: "Namaste! I saw you are looking at DSE admissions for Electronics. How can I help you?", time: "2:15 PM" }
-      ],
-      "rohan-kulkarni": [
-        { sender: "mentor", text: "Hello! COEP Pune cutoffs are out for the first merit list. Let me know if you need branch advice!", time: "11:30 AM" }
-      ]
-    });
-    this.auth = this.load(STORAGE_KEYS.AUTH, {
-      isLoggedIn: true,
-      user: {
-        name: "Shreay",
-        email: "shreay.student@careermitra.org",
-        role: "Student",
-        avatar: "S"
-      }
-    });
-    this.theme = this.load(STORAGE_KEYS.THEME, "light");
-    this.onboardingStep = this.load(STORAGE_KEYS.ONBOARDING_STEP, 0);
-    this.roadmapProgress = this.load(STORAGE_KEYS.ROADMAP_PROGRESS, []);
 
-    // Apply theme on initialization
+    // Remove legacy un-scoped demo storage so stale "Shreay" data can never leak.
+    this.purgeLegacyStorage();
+
+    this.guestLanguage = this.load(STORAGE_KEYS.GUEST_LANGUAGE, "English");
+    this.theme = this.load(STORAGE_KEYS.THEME, "light");
+
+    // Auth always starts in "loading" until Supabase resolves the active session.
+    this.auth = {
+      status: "loading",
+      isLoggedIn: false,
+      mfaRequired: false,
+      user: null
+    };
+
+    this.resetUserDataInMemory();
     this.applyTheme();
+  }
+
+  purgeLegacyStorage() {
+    try {
+      STORAGE_KEYS.LEGACY_KEYS.forEach((key) => localStorage.removeItem(key));
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  getUserStorageKey(uid) {
+    return uid ? `${STORAGE_KEYS.USER_STATE_PREFIX}${uid}` : null;
+  }
+
+  resetUserDataInMemory() {
+    const baseProfile = {
+      ...INITIAL_PROFILE,
+      language: this.guestLanguage || "English",
+      languages: [this.guestLanguage || "English", "Hindi", "English"].filter((l, i, a) => a.indexOf(l) === i),
+      languageSource: this.guestLanguage ? "manual" : "state"
+    };
+    this.profile = this.normalizeProfile(baseProfile);
+    this.bookings = [];
+    this.bookmarks = [];
+    this.messages = {};
+    this.onboardingStep = 0;
+    this.roadmapProgress = [];
+  }
+
+  persistCurrentUserData() {
+    const uid = this.auth?.user?.uid;
+    const key = this.getUserStorageKey(uid);
+    if (!key) return;
+    this.save(key, {
+      profile: this.profile,
+      bookings: this.bookings,
+      bookmarks: this.bookmarks,
+      messages: this.messages,
+      onboardingStep: this.onboardingStep,
+      roadmapProgress: this.roadmapProgress
+    });
+  }
+
+  loadUserDataForUid(uid) {
+    this.resetUserDataInMemory();
+    const key = this.getUserStorageKey(uid);
+    if (!key) return;
+    const saved = this.load(key, null);
+    if (!saved || typeof saved !== "object") return;
+
+    if (saved.profile) this.profile = this.normalizeProfile(saved.profile);
+    if (Array.isArray(saved.bookings)) this.bookings = saved.bookings;
+    if (Array.isArray(saved.bookmarks)) this.bookmarks = saved.bookmarks;
+    if (saved.messages && typeof saved.messages === "object") this.messages = saved.messages;
+    if (typeof saved.onboardingStep === "number") this.onboardingStep = Math.max(0, Math.min(6, saved.onboardingStep));
+    if (Array.isArray(saved.roadmapProgress)) this.roadmapProgress = saved.roadmapProgress;
   }
 
   normalizeProfile(profile) {
     const suggestedLanguage = inferRegionalLanguage(profile?.state, profile?.area);
     const supportedLanguages = LANGUAGE_OPTIONS.map(lang => lang.name);
     const legacyDefault = !profile?.languageSource && (!profile?.language || profile.language === "English");
-    const savedLanguage = legacyDefault ? suggestedLanguage : (profile.language || suggestedLanguage);
+    const savedLanguage = legacyDefault ? suggestedLanguage : (profile?.language || suggestedLanguage);
     const primaryLanguage = supportedLanguages.includes(savedLanguage) ? savedLanguage : suggestedLanguage;
-    const languageList = Array.isArray(profile.languages) && profile.languages.length
+    const languageList = Array.isArray(profile?.languages) && profile.languages.length
       ? profile.languages
       : [primaryLanguage, primaryLanguage === "Hindi" ? "English" : "Hindi"].filter((lang, idx, arr) => arr.indexOf(lang) === idx);
     const languages = languageList
@@ -84,7 +136,6 @@ class StateManager {
       const item = localStorage.getItem(key);
       return item ? JSON.parse(item) : fallback;
     } catch (e) {
-      console.warn("Storage load failed for", key, e);
       return fallback;
     }
   }
@@ -93,7 +144,7 @@ class StateManager {
     try {
       localStorage.setItem(key, JSON.stringify(val));
     } catch (e) {
-      console.warn("Storage save failed for", key, e);
+      // Ignore storage quota errors
     }
   }
 
@@ -115,20 +166,24 @@ class StateManager {
   // Profile Actions
   updateProfile(updates) {
     this.profile = { ...this.profile, ...updates };
-    this.save(STORAGE_KEYS.PROFILE, this.profile);
+    if (!this.auth.isLoggedIn && updates.language) {
+      this.guestLanguage = updates.language;
+      this.save(STORAGE_KEYS.GUEST_LANGUAGE, this.guestLanguage);
+    }
+    this.persistCurrentUserData();
     this.notify("profile", this.profile);
   }
 
   resetProfile() {
-    this.profile = { ...INITIAL_PROFILE };
-    this.save(STORAGE_KEYS.PROFILE, this.profile);
+    this.profile = this.normalizeProfile({ ...INITIAL_PROFILE });
+    this.persistCurrentUserData();
     this.notify("profile", this.profile);
   }
 
   // Onboarding Step
   setStep(step) {
     this.onboardingStep = Math.max(0, Math.min(6, step));
-    this.save(STORAGE_KEYS.ONBOARDING_STEP, this.onboardingStep);
+    this.persistCurrentUserData();
     this.notify("step", this.onboardingStep);
   }
 
@@ -143,7 +198,7 @@ class StateManager {
   // Bookings
   addBooking(booking) {
     this.bookings.unshift(booking);
-    this.save(STORAGE_KEYS.BOOKINGS, this.bookings);
+    this.persistCurrentUserData();
     this.notify("bookings", this.bookings);
   }
 
@@ -154,7 +209,7 @@ class StateManager {
     } else {
       this.roadmapProgress = [...this.roadmapProgress, step];
     }
-    this.save(STORAGE_KEYS.ROADMAP_PROGRESS, this.roadmapProgress);
+    this.persistCurrentUserData();
     this.notify("roadmapProgress", this.roadmapProgress);
   }
 
@@ -169,10 +224,9 @@ class StateManager {
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     };
     this.messages[mentorId].push(userMsg);
-    this.save(STORAGE_KEYS.MESSAGES, this.messages);
+    this.persistCurrentUserData();
     this.notify("messages", { mentorId, message: userMsg });
 
-    // Simulate a mentor response, tailored to what was actually asked
     setTimeout(() => {
       const mentor = MENTORS_DATA.find(m => m.id === mentorId);
       const reply = {
@@ -181,14 +235,12 @@ class StateManager {
         time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       };
       this.messages[mentorId].push(reply);
-      this.save(STORAGE_KEYS.MESSAGES, this.messages);
+      this.persistCurrentUserData();
       this.notify("messages", { mentorId, message: reply });
       window.dispatchEvent(new CustomEvent("mentor-reply", { detail: { mentorId, reply } }));
     }, 1200);
   }
 
-  // Builds a mentor reply that actually addresses the question asked,
-  // instead of picking a random unrelated line.
   generateMentorReply(mentor, question) {
     const q = (question || "").toLowerCase();
     const expertise = mentor?.expertise?.[0] || "your branch";
@@ -239,7 +291,7 @@ class StateManager {
     } else {
       this.bookmarks.push(collegeId);
     }
-    this.save(STORAGE_KEYS.BOOKMARKS, this.bookmarks);
+    this.persistCurrentUserData();
     this.notify("bookmarks", this.bookmarks);
     return this.bookmarks.includes(collegeId);
   }
@@ -248,45 +300,138 @@ class StateManager {
     return this.bookmarks.includes(collegeId);
   }
 
-  // Auth
-  login(email, role = "Student", name = "Shreay", mfaEnabled = false, method = "Email & Password") {
+  // Auth State Management (Single Source of Truth: Supabase Session + UID)
+  setAuthLoading() {
     this.auth = {
-      isLoggedIn: true,
-      user: {
-        name: name || email.split("@")[0],
-        email,
-        role,
-        avatar: (name || email)[0].toUpperCase(),
-        mfaEnabled: !!mfaEnabled,
-        loginMethod: method
-      }
-    };
-    this.save(STORAGE_KEYS.AUTH, this.auth);
-    this.notify("auth", this.auth);
-  }
-
-  updateUserName(name) {
-    if (!this.auth.isLoggedIn || !this.auth.user || !name) return;
-    this.auth.user.name = name;
-    this.auth.user.avatar = name[0].toUpperCase();
-    this.save(STORAGE_KEYS.AUTH, this.auth);
-    this.notify("auth", this.auth);
-  }
-
-  toggleMfa() {
-    if (!this.auth.isLoggedIn || !this.auth.user) return false;
-    this.auth.user.mfaEnabled = !this.auth.user.mfaEnabled;
-    this.save(STORAGE_KEYS.AUTH, this.auth);
-    this.notify("auth", this.auth);
-    return this.auth.user.mfaEnabled;
-  }
-
-  logout() {
-    this.auth = {
+      status: "loading",
       isLoggedIn: false,
+      mfaRequired: false,
       user: null
     };
-    this.save(STORAGE_KEYS.AUTH, this.auth);
+    this.notify("auth", this.auth);
+  }
+
+  syncFromSupabaseSession(session, dbProfile = null, mfaInfo = null, dbBookings = null, resolvedRole = null) {
+    if (!session?.user) {
+      this.clearSession();
+      return;
+    }
+
+    const u = session.user;
+    const meta = u.user_metadata || {};
+    const provider = u.app_metadata?.provider || "email";
+    const prevUid = this.auth?.user?.uid;
+
+    // Switch UID-scoped workspace cleanly when a different user signs in
+    if (prevUid !== u.id) {
+      this.loadUserDataForUid(u.id);
+    }
+
+    // Hydrate profile from database record if available
+    if (dbProfile) {
+      const mergedProfile = {
+        ...this.profile,
+        ...(dbProfile.qualification ? { qualification: dbProfile.qualification } : {}),
+        ...(dbProfile.stream ? { stream: dbProfile.stream } : {}),
+        ...(dbProfile.percentage !== null && dbProfile.percentage !== undefined ? { percentage: Number(dbProfile.percentage) } : {}),
+        ...(dbProfile.state ? { state: dbProfile.state } : {}),
+        ...(Array.isArray(dbProfile.exams) && dbProfile.exams.length ? { exams: dbProfile.exams } : {}),
+        ...(dbProfile.assessment ? { assessment: dbProfile.assessment } : {}),
+        ...(Array.isArray(dbProfile.interests) && dbProfile.interests.length ? { interests: dbProfile.interests } : {}),
+        ...(dbProfile.skills && Object.keys(dbProfile.skills).length ? { skills: dbProfile.skills } : {}),
+        ...(dbProfile.geo_mode ? { geoMode: dbProfile.geo_mode } : {}),
+        ...(dbProfile.area ? { area: dbProfile.area } : {}),
+        ...(dbProfile.radius ? { radius: dbProfile.radius } : {}),
+        ...(dbProfile.budget !== null && dbProfile.budget !== undefined ? { budget: Number(dbProfile.budget) } : {}),
+        ...(dbProfile.hostel !== null && dbProfile.hostel !== undefined ? { hostel: !!dbProfile.hostel } : {}),
+        ...(dbProfile.language ? { language: dbProfile.language, languageSource: "manual" } : {}),
+        ...(dbProfile.mentor_priority ? { mentorPriority: dbProfile.mentor_priority } : {})
+      };
+      this.profile = this.normalizeProfile(mergedProfile);
+      if (typeof dbProfile.onboarding_step === "number") {
+        this.onboardingStep = Math.max(0, Math.min(6, dbProfile.onboarding_step));
+      }
+      if (Array.isArray(dbProfile.bookmarked_colleges)) {
+        this.bookmarks = dbProfile.bookmarked_colleges;
+      }
+      if (Array.isArray(dbProfile.roadmap_progress)) {
+        this.roadmapProgress = dbProfile.roadmap_progress;
+      }
+    }
+
+    if (Array.isArray(dbBookings) && dbBookings.length) {
+      const existingIds = new Set(this.bookings.map(b => b.id));
+      const merged = [...dbBookings, ...this.bookings.filter(b => !existingIds.has(b.id))];
+      this.bookings = merged;
+    }
+
+    const rawName = dbProfile?.name || meta.full_name || meta.name || [meta.given_name, meta.family_name].filter(Boolean).join(" ") || "";
+    const email = u.email || dbProfile?.email || "";
+    const displayName = rawName.trim() || (email ? email.split("@")[0] : "User");
+    const rawRole = dbProfile?.role || meta.role || resolvedRole || "Student";
+    const role = rawRole === "Mentor" || rawRole === "mentor" ? "Mentor" : "Student";
+    const avatarUrl = meta.avatar_url || meta.picture || dbProfile?.avatar_url || "";
+    const loginMethod = provider === "google" ? "Google" : "Email & Password";
+
+    const mfaRequired = !!mfaInfo?.requiresChallenge;
+
+    this.auth = {
+      status: mfaRequired ? "mfa_pending" : "authenticated",
+      isLoggedIn: !mfaRequired,
+      mfaRequired,
+      user: {
+        uid: u.id,
+        name: displayName,
+        email,
+        role,
+        avatar: computeInitials(displayName, email),
+        avatarUrl,
+        mfaEnabled: !!mfaInfo?.enabled,
+        mfaFactorId: mfaInfo?.factorId || null,
+        loginMethod
+      }
+    };
+
+    this.persistCurrentUserData();
+    this.notify("auth", this.auth);
+  }
+
+  updateUserProfileMeta({ name, role, avatarUrl }) {
+    if (!this.auth.user) return;
+    const nextName = name ? String(name).trim() : this.auth.user.name;
+    const nextRole = role ? (role === "Mentor" ? "Mentor" : "Student") : this.auth.user.role;
+    this.auth.user = {
+      ...this.auth.user,
+      name: nextName,
+      role: nextRole,
+      avatar: computeInitials(nextName, this.auth.user.email),
+      ...(avatarUrl !== undefined ? { avatarUrl } : {})
+    };
+    this.notify("auth", this.auth);
+  }
+
+  setMfaState({ enabled, factorId, requiresChallenge = false }) {
+    if (!this.auth.user) return;
+    this.auth.user = {
+      ...this.auth.user,
+      mfaEnabled: !!enabled,
+      mfaFactorId: factorId || null
+    };
+    this.auth.mfaRequired = !!requiresChallenge;
+    this.auth.isLoggedIn = !requiresChallenge;
+    this.auth.status = requiresChallenge ? "mfa_pending" : "authenticated";
+    this.notify("auth", this.auth);
+  }
+
+  clearSession() {
+    this.auth = {
+      status: "unauthenticated",
+      isLoggedIn: false,
+      mfaRequired: false,
+      user: null
+    };
+    this.resetUserDataInMemory();
+    this.purgeLegacyStorage();
     this.notify("auth", this.auth);
   }
 
